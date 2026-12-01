@@ -71,7 +71,7 @@ class TempHome(unittest.TestCase):
 
 class BasicsTests(unittest.TestCase):
     def test_version_and_command_tables(self):
-        self.assertEqual(linkmycom.__version__, "0.7.4")
+        self.assertEqual(linkmycom.__version__, "0.7.5")
         for sub in ("hide", "unhide", "forget"):
             self.assertIn(sub, linkmycom.SUBCOMMANDS)
             self.assertIn(sub, linkmycom.COMMAND_HELP)
@@ -965,91 +965,6 @@ class AntivirusFriendlyLauncherTests(unittest.TestCase):
         err = "exec request failed on channel 0\n"
         self.assertIn("명령 실행을 거부", linkmycom.remote_rows_error([], err))
         self.assertIn("Connection timed out", linkmycom.remote_rows_error([], "ssh: connect to host x port 22: Connection timed out"))
-
-
-# ---------------------------------------------------------------- 0.7.4: 숨김 명령 yt(유튜브 채널 재생목록 띄우기).
-
-YT_MD = """---
-title: 유튜브 채널 주소
----
-
-| 채널 | 핸들 주소 | 채널 ID 주소 |
-|---|---|---|
-| 정치놀이 김박사 | https://www.youtube.com/@politicsdrkim | https://www.youtube.com/channel/UCPwuWzTTxLRM7Bd1QC8YF-w |
-| KNUTFOOD (식품공학과) | https://www.youtube.com/@KNUTFOOD | https://www.youtube.com/channel/UCX9Nfs2h9PKXZFxoA2qS7Wg |
-| 새 채널 김박사 | https://www.youtube.com/@newdrkim | https://www.youtube.com/channel/UCv651rRcZc5R7pbgblW7IwA |
-
-## 「전체 영상」 재생목록 (매일 채움)
-- 정치놀이 김박사: https://www.youtube.com/playlist?list=PLPJyIH7K7uXM
-- KNUTFOOD: https://www.youtube.com/playlist?list=PLBDgp2wjaAZI
-
-## 함께 쓰는 SNS
-- 인스타그램: https://www.youtube.com/playlist?list=PLnotinsection
-"""
-
-
-class HiddenYoutubeTests(unittest.TestCase):
-    def test_command_is_hidden_from_help_and_completion(self):
-        self.assertNotIn("yt", linkmycom.SUBCOMMANDS)
-        self.assertNotIn("yt", linkmycom.COMMAND_HELP)
-        out = io.StringIO()
-        with redirect_stdout(out):
-            self.assertEqual(linkmycom.main(["yt", "--help"]), 0)
-        self.assertIn("linkmycom yt", out.getvalue())
-
-    def test_channels_use_the_all_videos_section_and_fall_back_to_uploads(self):
-        chans = linkmycom.yt_channels(YT_MD)
-        self.assertEqual([c["list"] for c in chans], ["PLPJyIH7K7uXM", "PLBDgp2wjaAZI", "UUv651rRcZc5R7pbgblW7IwA"])
-        self.assertEqual([c["fallback"] for c in chans], [False, False, True])   # 표에만 있는 새 채널은 업로드 재생목록
-        self.assertEqual(chans[2]["name"], "새 채널 김박사")
-        self.assertEqual(linkmycom.yt_channels("# 빈 목록\n"), [])
-
-    def test_agent_script_is_ascii_compiles_and_uses_a_free_port(self):
-        s = linkmycom.yt_agent_script("start", ["PLa", "PLb"])
-        self.assertTrue(s.isascii())          # Windows 원격 실행기가 표준 입력으로 받는다
-        compile(s, "yt-agent", "exec")
-        self.assertTrue(s.startswith('CFG = {"action": "start", "lists": ["PLa", "PLb"]}\nSRC = "'))
-        ns: dict = {}
-        exec(s.split("\n", 2)[1], ns)                    # 감시 프로그램을 쓸 때 쓰는 자기 소스가 본문과 같다
-        self.assertEqual(ns["SRC"], linkmycom.YT_AGENT_PY)
-        for watch in ("def watch(", "yt-watch.pid", "Page.reload", "pythonw.exe"):
-            self.assertIn(watch, s)
-        self.assertIn("--remote-debugging-port=0", s)   # 고정 포트는 HopToDesk 와 부딪쳤다(2026-11-30)
-        self.assertNotIn("--remote-debugging-port=9333", s)
-        self.assertNotIn('"port"', s)
-        for flag in ("--user-data-dir=", "--autoplay-policy=no-user-gesture-required", "--disable-background-media-suspend"):
-            self.assertIn(flag, s)
-        for js in ("LOOP_ACTIVE", '"SHUFFLE"', "p.mute()", "aria-pressed"):
-            self.assertIn(js, s)
-
-    def test_parse_sorts_tabs_and_translates_reasons(self):
-        chans = linkmycom.yt_channels(YT_MD)
-        out = ("LMCYT|info|launched|edge\n"
-               "LMCYT|tab|0|ok|state=1 muted=1 loop=all shuffle=on playing=1 ad=0 err=0 t=5 pos=3/91\n"
-               "LMCYT|tab|2|fail|empty-playlist\n"
-               "LMCYT|tab|1|ok|state=1 muted=1 loop=all shuffle=on playing=1 ad=0 err=0 t=9 pos=1/179\n")
-        notes, tabs = linkmycom.yt_parse(out, chans)
-        self.assertEqual(notes, ["브라우저를 새로 띄움(Edge)"])
-        self.assertEqual([t[0] for t in tabs], ["정치놀이 김박사", "KNUTFOOD", "새 채널 김박사"])
-        self.assertEqual([t[1] for t in tabs], [True, True, False])
-        self.assertIn("3/91", tabs[0][2])
-        self.assertIn("비었거나", tabs[2][2])
-        notes, _ = linkmycom.yt_parse("LMCYT|info|launch-failed|no-console-user\n", chans)
-        self.assertEqual(notes, ["띄우지 못함: 화면 앞에 로그인한 사용자가 없음"])
-
-    def test_list_path_comes_from_config_only(self):
-        with self.assertRaises(SystemExit):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                linkmycom.cmd_yt({}, ["-n"])
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "list.md"
-            p.write_text(YT_MD, encoding="utf-8")
-            out = io.StringIO()
-            with redirect_stdout(out), mock.patch.object(linkmycom, "resolve_targets", return_value=[]), \
-                    mock.patch.object(linkmycom, "ssh_config_blocks", return_value=[]):
-                self.assertEqual(linkmycom.cmd_yt({"yt_list": str(p)}, ["-n"]), 0)
-            self.assertIn("playlist?list=PLBDgp2wjaAZI", out.getvalue())
-            self.assertIn("업로드 재생목록으로 대신", out.getvalue())
 
 
 if __name__ == "__main__":

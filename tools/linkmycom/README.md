@@ -99,6 +99,14 @@ GitHub 계정만으로는 신뢰가 부족하므로 0.4.4 부터 목록에 서�
 
 확인 순서는 서명 → SHA256 → `compile()` 문법 → 버전이며, 하나라도 어긋나면 설치된 파일을 그대로 둡니다. 받은 바이트를 그대로 써서 교체합니다. 같은 거울의 sha256 은 무결성만 보장하므로 진본성은 서명이 맡습니다.
 
+0.8.0 에서 바뀐 것.
+
+- 일일 유지(`maintain`, 예약 작업 `LinkMyCom-KeysRefresh`·Mac launchd)가 이 PC 의 CLI 설치본 전부를 서명 확인 뒤 최신으로 바꿉니다. 아무도 터미널에서 `lmc` 를 치지 않는 PC 도 옛 판으로 남지 않습니다. `doctor`·`status`·`fleet status` 의 자동 업데이트에 "CLI 매일"이 들어가고, 작업이 없으면 WARN 이며 `doctor --fix` 가 다시 예약합니다. 터미널 프로필(`lmc profiles`)이 있으면 장비가 바뀔 때 다시 씁니다.
+- 새 명령: `lmc go <이름>`(화면·SSH·파일·클립보드·파일 전송 창을 숫자 하나로), `lmc ssh <이름> [--tab]`(Windows Terminal 새 탭), `lmc mac settings|vnc|restart-server <이름>`(원격 Mac 의 권한 설정 창 열기·macOS 화면 공유로 들어가기·앱 서버 다시 띄우기).
+- `lmc send` 는 폴더를 zip 으로 묶어 보내고(`--no-zip` 이면 거부) 꺼진 PC 는 건너뜁니다(`--force`). `lmc clip` 은 이미지(PNG, `--image <파일>`)를 보내고(앱 0.9.0 이상), 대상을 빼면 마지막 대상, `all` 이면 켜진 PC 전부에 보냅니다.
+- `doctor --permissions` 가 최근 로그에 판정이 있으면 앱 창을 띄우지 않고, "옛 서명 기록" 줄로 앱 재설치 뒤 권한이 풀리는 원인(cdhash 불일치)을 보입니다. `--permissions --fix [--yes]` 는 그 서비스만 `tccutil reset` 하고 설정 창을 엽니다. Mac 점검에 "macOS 화면 공유(5900)" 줄이 붙습니다.
+- `lmc screen --gather` 가 모으기를 기다리지 않고 바로 돌아옵니다. `fleet status`·`doctor --all`·`fleet update` 는 8대씩 동시에, `fleet status` 의 원격 시간 제한은 60초입니다.
+
 0.7.3 에서 고친 것.
 
 - `doctor --permissions` 가 Mac 에 띄운 LinkMyCom 창을 가끔 닫지 못하고 남기던 문제. 창이 남으면 다음 점검이 "판정 못 함"으로 끝났습니다. 창 프로세스를 명령줄 전체 일치 대신 "`--` 인수가 없는 LinkMyCom 프로세스"로 찾습니다.

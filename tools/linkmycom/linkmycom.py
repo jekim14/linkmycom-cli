@@ -39,10 +39,15 @@
                                  원격의 화면공유·타워 업데이터 시작(--wait: 결과까지 기다림) / .prev 로 되돌리기
   linkmycom fleet fix [이름|a,b|all] [-n]   원격 PC 에서 관리자 권한 없는 복구(doctor --fix --no-admin)를 돌려 PC 별 결과 표
   linkmycom exec ... [--os windows|macos|linux] [--ps]   OS 로 거르기, Windows 대상 PowerShell 감싸기
-  linkmycom send <파일...> --to <이름,...>     Taildrop 으로 파일 보내기(대상 병렬)
+  linkmycom go <이름> [1-5]            화면·SSH·파일 보내기·클립보드 보내기·파일 전송 창 중 숫자 하나로 실행
+  linkmycom ssh <이름> [--tab] [ssh 인자...]   SSH 접속(--tab: Windows Terminal 새 탭, 없으면 지금 창)
+  linkmycom mac settings <이름> <screen|accessibility|input> [--watch] | mac vnc <이름> | mac restart-server <이름>
+                                 Mac 권한 설정 창을 원격으로 열기 / macOS 화면 공유(5900)로 들어가기 / 앱 서버 다시 띄우기
+  linkmycom send <파일·폴더...> --to <이름,...> [--no-zip] [--force]   Taildrop 으로 보내기(폴더는 zip, 꺼진 PC 는 건너뜀)
   linkmycom inbox [폴더] [--wait]     Taildrop 으로 받은 파일을 폴더(기본 Downloads)로 옮기기
-  linkmycom clip <이름,...> [--text "..."] [--file <경로>...]
-                                 클립보드(또는 텍스트·파일)를 그 PC 들의 LinkMyCom 앱(0.6.0 트레이, 21120)으로 보내기
+  linkmycom clip [<이름,...>|all] [--text "..."] [--file <경로>...] [--image <파일.png>]
+                                 클립보드(또는 텍스트·파일·이미지)를 그 PC 들의 LinkMyCom 앱(트레이, 21120)으로 보내기.
+                                 이름을 빼면 마지막 대상, all 은 켜진 PC 전부
   linkmycom forward <이름> [<로컬:원격>...] [--bg] | forward list | forward stop [번호|all]
                                  ssh -N -L 로 포트 잇기(--bg: 백그라운드, 규칙을 빼면 set <이름> forward=.. 저장 규칙)
   linkmycom open <이름> [경로]        그 PC 의 공유 폴더 열기(Windows 탐색기 UNC 경로, macOS smb://)
@@ -88,7 +93,7 @@ from pathlib import Path
 
 # difflib·tempfile·threading·urllib.request·concurrent.futures 는 쓰는 함수 안에서 늦게 임포트한다(시작 시간 절약).
 
-__version__ = "0.7.5"
+__version__ = "0.8.0"
 
 # linkmycom(옛 tssh)은 LinkMyCom 저장소(jekim14/linkmycom, 비공개)의 tools/linkmycom 에서 개발하고, 공개 거울 저장소
 # jekim14/linkmycom-cli(옛 jekim14/tssh)의 같은 경로로 배포한다. 거울은 옛 설치본을 위해 tools/tssh/ 에도 같은 파일을 둔다. 업데이트·공개키 목록·설치 스크립트는 인증 없이 받을 수 있는 거울에서 가져온다.
@@ -120,7 +125,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
 SUBCOMMANDS = {"list", "ls", "set", "unset", "resolve", "export", "config", "update", "version", "help", "last",
                "setup", "keys", "display", "screen", "password", "doctor", "completion",
                "send", "inbox", "exec", "fleet", "forward", "clip", "maintain", "history", "hostkey", "sessions",
-               "open", "cp", "wake", "profiles", "audit", "status", "hide", "unhide", "forget"}
+               "open", "cp", "wake", "profiles", "audit", "status", "hide", "unhide", "forget", "go", "ssh", "mac"}
 HOSTS_CACHE_PATH = CONFIG_DIR / "hosts.txt"
 SSH_DIR = Path.home() / ".ssh"
 LOCAL_KEY = SSH_DIR / "id_ed25519"
@@ -2073,13 +2078,7 @@ def cmd_screen(peers: list[dict], cfg: dict, blocks: list[dict], args: list[str]
     if not args:
         die(SCREEN_USAGE)
     peer = pick_one_or_die(peers, cfg, blocks, args[0])
-    gather_thread = None
-    if gather and peer["os"] == "windows":
-        # 모으기(최대 60초)를 기다리지 않고 뷰어를 먼저 띄운다. 스레드는 끝까지 기다려 원격 예약 작업이 남지 않게 한다.
-        import threading
-
-        gather_thread = threading.Thread(target=lambda: _gather_quietly(peers, cfg, blocks, peer["name"]))
-        gather_thread.start()
+    gather_name = peer["name"] if gather and peer["os"] == "windows" else None
     # 한 컴퓨터에 Tailscale 이 두 개 떠 있는 경우처럼 화면 접속만 다른 노드로 해야 할 때 screen= 설정을 따른다.
     alt = host_settings(peer, cfg, blocks).get("screen")
     if alt:
@@ -2105,19 +2104,15 @@ def cmd_screen(peers: list[dict], cfg: dict, blocks: list[dict], args: list[str]
         kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen([exe, switch, peer["ip"]], **kwargs)
     record_history("screen", [peer["name"]], detail=switch)
-    if gather_thread is not None:
-        gather_thread.join()
+    if gather_name:
+        # 0.8.0: 모으기(최대 60초)는 분리된 프로세스로 돌리고 기다리지 않는다(이전엔 스레드를 끝까지 join 해 터미널이 묶였다).
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "display", gather_name, "gather"], **kwargs)
+        except OSError as e:
+            warn(f"창 모으기를 시작하지 못했습니다: {e}")
     return 0
-
-
-def _gather_quietly(peers: list[dict], cfg: dict, blocks: list[dict], name: str) -> None:
-    """screen --gather 의 백그라운드 모으기. die(SystemExit) 가 나도 뷰어 쪽을 흔들지 않는다."""
-    try:
-        cmd_display(peers, cfg, blocks, [name, "gather"])
-    except SystemExit:
-        pass
-    except Exception as e:  # noqa: BLE001
-        warn(f"창 모으기를 하지 못했습니다: {e}")
 
 
 def cmd_password() -> int:
@@ -2155,7 +2150,7 @@ LAUNCHD = "com.linkmycom.keys-refresh"
 UNIT = "linkmycom-keys"
 UPD_TASKS = ("LinkMyCom-NativeUpdate", "LinkMyCom-TowerUpdate")
 TOWER_TASK = "LinkMyCom-Tower"
-UPD_ALL = UPD_TASKS + (TOWER_TASK,)
+UPD_ALL = UPD_TASKS + (TOWER_TASK, TASK)
 UPD_LAUNCHD = "com.linkmycom.native-update"
 CLIP_PORT = 21120
 PIPE = subprocess.PIPE
@@ -2471,6 +2466,28 @@ if WIN or MAC:
     else:
         out("auto_update", "OK", "; ".join(parts))
 
+# cli_auto: the daily 'lmc maintain --quiet' job (keys refresh + CLI auto update, 0.8.0) and its last run in state.json. Also in --versions mode.
+if WIN:
+    cli_job = bool(TASK_OK.get(TASK))
+elif MAC:
+    cli_job = os.path.exists(os.path.join(HOME, "Library", "LaunchAgents", LAUNCHD + ".plist"))
+elif shutil.which("systemctl"):
+    cli_job = run(["systemctl", "--user", "is-enabled", UNIT + ".timer"], 15)[0] == 0
+else:
+    cli_job = False
+try:
+    st0 = json.loads(read(os.path.join(HOME, ".tssh", "state.json")) or "{}")
+    mt = st0.get("maintain") if isinstance(st0, dict) else None
+except ValueError:
+    mt = None
+mt = mt if isinstance(mt, dict) else {}
+merr = [str(e) for e in (mt.get("errors") or []) if str(e).startswith("cli_update")]
+mlast = ("last maintain " + str(mt.get("time") or "")[:16].replace("T", " ")) if mt.get("time") else "no maintain run recorded"
+if cli_job:
+    out("cli_auto", "OK", "CLI daily (maintain job); " + mlast + (("; error: " + merr[0][:80]) if merr else ""))
+else:
+    out("cli_auto", "WARN", "no daily job for CLI auto update (%s missing; run 'lmc doctor --fix')" % (TASK if WIN else LAUNCHD if MAC else UNIT))
+
 # The three scheduled tasks one by one (also in --versions mode); the keys-refresh task is reported later as keys_task.
 if WIN:
     for key, name, needed, hint in (
@@ -2550,6 +2567,12 @@ if MAC and not ONLY_VERSIONS:
     for r in ts_install_rows(app_st, brew_st):
         out(*r)
     out("permissions", "INFO", "not checked (needs sudo): run 'lmc doctor --permissions' to check screen recording, accessibility and input monitoring")
+    # mac_vnc: macOS Screen Sharing (5900, Apple account auth only). When LinkMyCom input is refused it is the way in to turn the permissions on.
+    try:
+        socket.create_connection(("127.0.0.1", 5900), 1.0).close()
+        out("mac_vnc", "INFO", "5900 on: if LinkMyCom control does not work, connect with it ('lmc mac vnc <name>') and turn the permissions on")
+    except OSError:
+        out("mac_vnc", "INFO", "5900 off (System Settings > General > Sharing > Screen Sharing)")
 
 if not ONLY_VERSIONS:
     if WIN:
@@ -2674,7 +2697,8 @@ DOCTOR_LABELS = {
     "task_tower_update": "예약 작업 TowerUpdate", "task_native_update": "예약 작업 NativeUpdate",
     "ts_app": "Tailscale.app", "ts_brew": "Tailscale(Homebrew)", "ts_dup": "Tailscale 중복 설치",
     "permissions": "Mac 권한", "perm_screen": "화면 기록", "perm_access": "손쉬운 사용(입력 보내기)",
-    "perm_input": "입력 모니터링",
+    "perm_input": "입력 모니터링", "perm_stale": "옛 서명 기록", "cli_auto": "CLI 자동 업데이트(매일)",
+    "mac_vnc": "macOS 화면 공유(5900)",
 }
 DOCTOR_COLORS = {"OK": "32", "FAIL": "31", "WARN": "33", "INFO": "36", "SKIP": "90"}
 
@@ -2830,7 +2854,7 @@ def cmd_doctor(cfg: dict, args: list[str]) -> int:
         return cmd_doctor_all(cfg, as_json=as_json)
     host = next((a for a in args if not a.startswith("-")), None)
     if "--permissions" in args:
-        return cmd_doctor_permissions(cfg, host, as_json)
+        return cmd_doctor_permissions(cfg, host, as_json, fix="--fix" in args, yes="--yes" in args)
     if not host and "--fix" in args:
         return cmd_doctor_fix(cfg, dry="-n" in args or "--dry-run" in args, no_admin="--no-admin" in args)
     if not host:
@@ -2897,19 +2921,29 @@ BIN="$APP/Contents/MacOS/LinkMyCom"
 if [ ! -d "$APP" ]; then echo "LMCTCC|NOAPP"; exit 0; fi
 if ! sudo -n true 2>/dev/null; then echo "LMCTCC|NOSUDO"; exit 0; fi
 OUT=$(mktemp /tmp/lmc-perm.XXXXXX)
+PRED='(subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "AUTHREQ" OR eventMessage CONTAINS[c] "linkmycom"))'
 mainpids() { for p in $(pgrep -f "^$BIN"); do ps -o args= -p "$p" 2>/dev/null | grep -q -- ' --' || printf '%s ' "$p"; done; }
-before=$(mainpids)
-sudo -n log stream --info --debug --style compact --predicate '(subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "AUTHREQ" OR eventMessage CONTAINS[c] "linkmycom"))' > "$OUT" 2>/dev/null &
-STREAM=$!
-sleep 2
-open -g -a "$APP"
-sleep 16
-sudo -n pkill -P $STREAM 2>/dev/null; sudo -n kill $STREAM 2>/dev/null
-after=$(mainpids)
-for p in $after; do case " $before " in *" $p "*) ;; *) kill "$p" 2>/dev/null ;; esac; done
+# 0.8.0: when the last 5 minutes of the log already hold a LinkMyCom decision, use it and do not open the app window.
+sudo -n log show --last 5m --info --debug --style compact --predicate "$PRED" > "$OUT" 2>/dev/null
+if grep -a -i 'linkmycom' "$OUT" | grep -aq 'msgID='; then
+  echo "LMCTCC|RECENT"
+else
+  : > "$OUT"
+  before=$(mainpids)
+  sudo -n log stream --info --debug --style compact --predicate "$PRED" > "$OUT" 2>/dev/null &
+  STREAM=$!
+  sleep 2
+  open -g -a "$APP"
+  sleep 16
+  sudo -n pkill -P $STREAM 2>/dev/null; sudo -n kill $STREAM 2>/dev/null
+  after=$(mainpids)
+  for p in $after; do case " $before " in *" $p "*) ;; *) kill "$p" 2>/dev/null ;; esac; done
+fi
 echo "LMCTCC|BEGIN"
 ids=$(grep -a -i 'linkmycom' "$OUT" | grep -a -o 'msgID=[0-9.]*' | sort -u)
 for id in $ids; do grep -a -w -F "$id" "$OUT" | cut -c1-400 | head -12; done
+grep -a -i 'matchesCodeRequirement' "$OUT" | grep -a -i 'linkmycom' | cut -c1-400 | head -12
+echo "LMCTCC|CURRENT|$(codesign -dr - "$APP" 2>&1 | grep -a -o 'cdhash H"[0-9a-fA-F]*"' | head -1 | sed 's/cdhash H"//; s/"//')"
 echo "LMCTCC|END"
 rm -f "$OUT"
 '''
@@ -2979,26 +3013,125 @@ def permission_rows_from_output(out: str) -> list[tuple[str, str, str]]:
                  "'linkmycom doctor --permissions' 를 실행하세요(원격은 sudo -n 이 되도록 NOPASSWD 가 필요)")]
     if "LMCTCC|BEGIN" not in out:
         return [("permissions", "FAIL", "권한 확인 스크립트가 끝까지 돌지 않았습니다: " + last_line(out, "출력 없음"))]
-    return permission_rows(parse_tcc_log(out))
+    rows = permission_rows(parse_tcc_log(out))
+    stale = stale_signature_row(out)  # 0.8.0 M1: 옛 서명 기록(고치기 전에도 표에 보인다)
+    return rows + [stale] if stale else rows
 
 
-def cmd_doctor_permissions(cfg: dict, host: str | None, as_json: bool = False) -> int:
-    """doctor --permissions [이름]: Mac 의 화면 기록·손쉬운 사용·입력 모니터링을 tccd 로그로 판정한다(약 20초, sudo 필요)."""
-    import shlex
+# tccd 의 service 이름 → tccutil reset 이름, 그 권한을 켜는 설정 창 앵커.
+TCC_RESET = {"kTCCServiceScreenCapture": "ScreenCapture", "kTCCServiceAccessibility": "Accessibility",
+             "kTCCServicePostEvent": "PostEvent", "kTCCServiceListenEvent": "ListenEvent"}
+TCC_SERVICE_ANCHOR = {"kTCCServiceScreenCapture": "Privacy_ScreenCapture", "kTCCServiceAccessibility": "Privacy_Accessibility",
+                      "kTCCServicePostEvent": "Privacy_Accessibility", "kTCCServiceListenEvent": "Privacy_ListenEvent"}
 
+
+def parse_stale_signatures(text: str) -> tuple[str, dict[str, list[str]]]:
+    """MAC_PERM_SCRIPT 출력에서 (지금 앱 서명의 cdhash, {tccd service 이름('' 이면 서비스 불명): [옛 cdhash...]}).
+    옛 기록 = 'matchesCodeRequirement: … LinkMyCom : cdhash H"<해시>"; status: -67050' 줄의 해시가 지금 서명과 다른 것
+    (ad-hoc 서명 앱을 다시 설치하면 cdhash 가 바뀌어 TCC 의 옛 허용 기록이 새 앱에 맞지 않는다)."""
+    m = re.search(r"LMCTCC\|CURRENT\|([0-9a-fA-F]+)", text)
+    cur = m.group(1).lower() if m else ""
+    svc_of: dict[str, str] = {}
+    for line in text.splitlines():
+        mid, s = re.search(r"msgID=([0-9.]+)", line), re.search(r"service=(kTCCService\w+)", line)
+        if mid and s:
+            svc_of[mid.group(1)] = s.group(1)
+    stale: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        h = re.search(r'cdhash H"([0-9a-fA-F]+)"', line)
+        if not h or "-67050" not in line or "linkmycom" not in line.lower():
+            continue
+        digest = h.group(1).lower()
+        if cur and digest == cur:
+            continue
+        mid = re.search(r"msgID=([0-9.]+)", line)
+        found = stale.setdefault(svc_of.get(mid.group(1), "") if mid else "", [])
+        if digest not in found:
+            found.append(digest)
+    return cur, stale
+
+
+def stale_signature_row(out: str) -> tuple[str, str, str] | None:
+    """doctor --permissions 표의 '옛 서명 기록' 줄. 출력에 서명 정보가 없으면 None(옛 출력과 시험 호환)."""
+    if "LMCTCC|CURRENT|" not in out and 'cdhash H"' not in out:
+        return None
+    cur, stale = parse_stale_signatures(out)
+    if not stale:
+        return ("perm_stale", "OK", "없음" + (f"(앱 서명 cdhash {cur[:12]})" if cur else ""))
+    names = sorted({TCC_PANE[TCC_SERVICES[s]] for s in stale if s in TCC_SERVICES}) or ["서비스 불명(전부)"]
+    olds = sorted({h for hs in stale.values() for h in hs})
+    return ("perm_stale", "WARN", f"있음: {', '.join(names)} — 앱을 다시 설치해 서명(cdhash {', '.join(h[:12] for h in olds)} → "
+            f"{cur[:12] or '?'})이 바뀐 뒤에도 옛 기록이 남아 켜도 듣지 않을 수 있음. 고치기: linkmycom doctor <이름> --permissions --fix")
+
+
+def mac_fix_plan(stale: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """옛 기록이 걸린 서비스의 (tccutil reset 이름들, 열 설정 창 앵커들). 서비스를 알 수 없으면 네 서비스 전부."""
+    services = [s for s in stale if s in TCC_RESET]
+    if "" in stale or not services:
+        services = list(TCC_RESET)
+    resets = list(dict.fromkeys(TCC_RESET[s] for s in services))
+    anchors = list(dict.fromkeys(TCC_SERVICE_ANCHOR[s] for s in services))
+    return resets, anchors
+
+
+def mac_fix_script(resets: list[str], anchors: list[str]) -> str:
+    """tccutil reset(sudo -n 먼저, 안 되면 사용자 권한)과 설정 창 열기. 결과를 LMCFIX|RESET|<서비스> 같은 줄로 낸다."""
+    lines = [f'(sudo -n tccutil reset {r} {MAC_BUNDLE_ID} || tccutil reset {r} {MAC_BUNDLE_ID}) >/dev/null 2>&1 '
+             f'&& echo "LMCFIX|RESET|{r}" || echo "LMCFIX|FAIL|{r}"' for r in resets]
+    lines += [f'open "{MAC_PANE_URL}{a}" && echo "LMCFIX|OPEN|{a}"' for a in anchors]
+    return "\n".join(lines) + "\n"
+
+
+def mac_permission_fix(cfg: dict, peer: dict | None, name: str, out: str, yes: bool) -> int:
+    """doctor --permissions --fix: 옛 cdhash 기록이 있는 서비스만 tccutil reset 하고 그 설정 창을 연다. --yes 없으면 묻는다."""
+    cur, stale = parse_stale_signatures(out)
+    if not stale:
+        print("옛 서명 기록이 없어 고칠 것이 없습니다.")
+        return 0
+    resets, anchors = mac_fix_plan(stale)
+    print(c("--fix 할 일", "1"))
+    for r in resets:
+        print(f"  tccutil reset {r} {MAC_BUNDLE_ID}")
+    print("  그 설정 창 열기: " + ", ".join(anchors))
+    if not yes:
+        if not sys.stdin.isatty():
+            print("비대화형이라 묻지 못했습니다. 고치려면 --yes 를 붙이세요.", file=sys.stderr)
+            return 1
+        try:
+            ans = input("권한 기록을 지우고 설정 창을 열까요? 지운 뒤 LinkMyCom 을 다시 켜야 합니다 [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans not in ("y", "yes"):
+            print("취소했습니다.")
+            return 1
+    rc, fout, ferr = mac_run(cfg, peer, mac_fix_script(resets, anchors), 60)
+    failed = 0
+    for line in fout.splitlines():
+        if line.startswith("LMCFIX|"):
+            _, kind, what = (line.split("|", 2) + ["", ""])[:3]
+            failed += kind == "FAIL"
+            print(("  " + c("OK  ", "32") if kind != "FAIL" else "  " + c("실패 ", "31")) + {"RESET": "기록 지움 ", "OPEN": "창 열기 ",
+                                                                                     "FAIL": "지우지 못함 "}.get(kind, kind + " ") + what)
+    if not fout.strip():
+        print(c("실행 결과가 없습니다: " + last_line(ferr, "출력 없음"), "31"), file=sys.stderr)
+        return 1
+    print(f"다음: 그 Mac 화면에서 LinkMyCom 을 켠 뒤 'linkmycom mac restart-server {name}' 로 앱 서버를 다시 띄우세요.")
+    return 1 if failed else 0
+
+
+def cmd_doctor_permissions(cfg: dict, host: str | None, as_json: bool = False, fix: bool = False, yes: bool = False) -> int:
+    """doctor --permissions [이름] [--fix [--yes]]: Mac 의 화면 기록·손쉬운 사용·입력 모니터링을 tccd 로그로 판정한다
+    (최근 로그에 판정이 있으면 바로, 없으면 앱을 잠깐 열어 약 20초, sudo 필요). --fix 는 옛 서명 기록을 지운다."""
+    if fix and as_json:
+        die("--fix 는 --json 과 함께 쓸 수 없습니다.")
+    peer: dict | None = None
     if host is None:
         if platform.system() != "Darwin":
             print("이 PC 는 macOS 가 아닙니다. Mac 은 'linkmycom doctor <Mac 이름> --permissions' 로 확인하세요.", file=sys.stderr)
             return 1
         name, ip, os_name, title = platform.node().split(".")[0], "(이 PC)", "macos", "linkmycom doctor --permissions · 이 Mac"
         if not as_json:
-            print(c("→ LinkMyCom 을 잠깐 열어 권한 판정 로그를 읽습니다(약 20초)...", "36"))
-        try:
-            r = subprocess.run(["/bin/bash", "-c", MAC_PERM_SCRIPT], capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=90, stdin=subprocess.DEVNULL)
-            out, err = r.stdout, r.stderr
-        except (OSError, subprocess.TimeoutExpired) as e:
-            out, err = "", str(e)
+            print(c("→ 권한 판정 로그를 읽습니다(최근 로그에 판정이 있으면 바로, 없으면 LinkMyCom 을 잠깐 열어 약 20초)...", "36"))
     else:
         blocks = ssh_config_blocks()
         peer, _ = pick_cached(cfg, blocks, host)
@@ -3007,13 +3140,16 @@ def cmd_doctor_permissions(cfg: dict, host: str | None, as_json: bool = False) -
             return 1
         name, ip, os_name, title = peer["name"], peer["ip"], "macos", f"linkmycom doctor --permissions · {peer['name']}"
         if not as_json:
-            print(c(f"→ {peer['name']} 에서 LinkMyCom 을 잠깐 열어 권한 판정 로그를 읽습니다(약 20초)...", "36"))
-        rc, out, err = run_remote(peer, cfg, blocks, ["bash -c " + shlex.quote(MAC_PERM_SCRIPT)], timeout=90)
+            print(c(f"→ {peer['name']} 에서 권한 판정 로그를 읽습니다(최근 로그에 판정이 있으면 바로, 없으면 LinkMyCom 을 잠깐 열어 약 20초)...", "36"))
+    rc, out, err = mac_run(cfg, peer, MAC_PERM_SCRIPT, 90)
     rows = permission_rows_from_output(out) if out.strip() else [
         ("permissions", "FAIL", "SSH 실패: " + last_line(err, "출력 없음"))]
     if as_json:
         return print_doctor_json({"name": name, "ip": ip, "os": os_name, "rows": rows, "error": ""})
-    return print_doctor(title, rows)
+    result = print_doctor(title, rows)
+    if fix and out.strip():
+        return result or mac_permission_fix(cfg, peer, name, out, yes)
+    return result
 
 
 def print_doctor_json(result: dict) -> int:
@@ -3030,7 +3166,8 @@ def print_doctor_json(result: dict) -> int:
 BATCH_SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
 HOSTKEY_FAILED = "Host key verification failed"
 EXEC_REFUSED = "exec request failed on channel"
-REMOTE_WORKERS = 5
+REMOTE_WORKERS = 8  # 0.8.0: 5 → 8(fleet status·doctor --all·fleet update 동시 작업)
+FLEET_STATUS_TIMEOUT = 60  # 0.8.0: 120 → 60초(fleet status 의 PC 한 대당 원격 시간 제한)
 
 
 def pick_cached(cfg: dict, blocks: list[dict], query: str) -> tuple[dict, list[dict]]:
@@ -3330,15 +3467,19 @@ def cmd_doctor_all(cfg: dict, as_json: bool = False) -> int:
 def auto_update_summary(rows: list[tuple[str, str, str]]) -> str:
     """doctor 의 auto_update 줄을 fleet 표 한 칸으로: '상태 마지막결과' (작업이 빠졌으면 '없음 <작업>')."""
     row = next(((s, d) for n, s, d in rows if n == "auto_update"), None)
-    if not row:
-        return "-"
-    status, detail = row
-    if status == "INFO":
-        return "-"
-    miss = re.search(r"missing ([^;\s]+)", detail)
-    last = re.search(r"last ([^;\s]+)", detail)
-    extra = ("없음 " + miss.group(1).replace("LinkMyCom-", "")) if miss else (last.group(1) if last else "기록 없음")
-    return f"{status} {extra}"
+    base = "-"
+    if row and row[0] != "INFO":
+        status, detail = row
+        miss = re.search(r"missing ([^;\s]+)", detail)
+        last = re.search(r"last ([^;\s]+)", detail)
+        extra = ("없음 " + miss.group(1).replace("LinkMyCom-", "")) if miss else (last.group(1) if last else "기록 없음")
+        base = f"{status} {extra}"
+    # 0.8.0: 일일 유지 작업이 CLI 도 자동으로 올리므로 그 작업이 있는지를 뒤에 붙인다(doctor 의 cli_auto 줄).
+    cli = next((s for n, s, _ in rows if n == "cli_auto"), None)
+    if not cli:
+        return base
+    cli_text = "CLI 매일" if cli == "OK" else "CLI 작업 없음"
+    return cli_text if base == "-" else f"{base} {cli_text}"
 
 
 def cli_versions(rows: list[tuple[str, str, str]]) -> dict[str, str]:
@@ -3517,7 +3658,7 @@ def fleet_rows(cfg: dict) -> list[dict]:
         if skipped:
             return skipped
         remote, stdin_text = doctor_remote_command(peer["os"], versions_only=True)
-        rc, out, err = run_remote(peer, cfg, blocks, [remote], stdin_text, timeout=120, ssh=ssh)
+        rc, out, err = run_remote(peer, cfg, blocks, [remote], stdin_text, timeout=FLEET_STATUS_TIMEOUT, ssh=ssh)
         rows = parse_doctor_lines(out)
         return {"name": peer["name"], "ip": peer["ip"], "os": peer["os"], "peer": peer, "rows": rows,
                 "error": remote_rows_error(rows, err)}
@@ -3828,44 +3969,87 @@ def parse_send_args(args: list[str]) -> tuple[list[str], list[str]]:
             files.append(a)
         i += 1
     if not files or not targets:
-        die("사용법: linkmycom send <파일...> --to <이름,이름,...>")
+        die("사용법: linkmycom send <파일·폴더...> --to <이름,이름,...> [--no-zip] [--force]")
     return files, targets
 
 
 def cmd_send(cfg: dict, args: list[str]) -> int:
-    """Taildrop 으로 파일을 보낸다. 대상마다 'tailscale file cp <파일들> <주소>:' 한 번, 대상은 최대 3곳 병렬."""
+    """Taildrop 으로 파일을 보낸다. 대상마다 'tailscale file cp <파일들> <주소>:' 한 번, 대상은 최대 3곳 병렬.
+    0.8.0: 폴더는 zip 으로 묶어 보내고(--no-zip 이면 거부), 꺼진 PC 는 건너뛴다(--force 면 보냄)."""
+    no_zip, force = "--no-zip" in args, "--force" in args
+    args = [a for a in args if a not in ("--no-zip", "--force")]
     files, names = parse_send_args(args)
-    missing = [f for f in files if not os.path.isfile(f)]
+    missing = [f for f in files if not os.path.exists(f)]
     if missing:
-        die(f"보낼 파일이 없거나 폴더입니다: {', '.join(missing)}")
+        die(f"보낼 파일이 없습니다: {', '.join(missing)}")
+    folders = [f for f in files if os.path.isdir(f)]
+    if folders and no_zip:
+        die(f"폴더는 보내지 않습니다(--no-zip): {', '.join(folders)}. 폴더를 zip 으로 묶어 보내려면 --no-zip 을 빼세요.")
     blocks = ssh_config_blocks()
     peers: list[dict] = []
     for n in names:  # 모두 먼저 풀어 두고(모호하면 여기서 끝남) 보내기 시작한다.
         p, _ = pick_cached(cfg, blocks, n.strip())
         if all(x["name"] != p["name"] for x in peers):
             peers.append(p)
+    # 0.8.0: 꺼진 PC 는 기본으로 건너뛴다(--force 면 그래도 보냄). 건너뛴 PC 는 실패가 아니다.
+    skipped = [] if force else [p for p in peers if not p["online"]]
+    for p in skipped:
+        print(c(f"[{p['name']}]", "36") + " " + c("건너뜀(꺼져 있음, 그래도 보내려면 --force)", "90"))
+    peers = [p for p in peers if p not in skipped]
+    if not peers:
+        print("보낼 수 있는 PC 가 없습니다.", file=sys.stderr)
+        return 1
     exe = tailscale_exe()
     for p in peers:
         if not p["online"]:
-            warn(f"{p['name']} 은(는) 오프라인으로 표시됩니다. 그래도 보냅니다.")
-    total = sum(os.path.getsize(f) for f in files)
-    record_history("send", [p["name"] for p in peers], detail=f"{len(files)} files {total} bytes")
-    print(c(f"→ 파일 {len(files)}개({total / 1048576:.1f} MiB) 를 {', '.join(p['name'] for p in peers)} 로 보냅니다", "36"))
+            warn(f"{p['name']} 은(는) 오프라인으로 표시됩니다. --force 라서 보냅니다.")
+    import tempfile
 
-    def send(peer: dict) -> tuple[int, str]:
-        try:
-            r = subprocess.run([exe, "file", "cp", *files, f"{peer['ip']}:"], capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
-        except OSError as e:
-            return 255, str(e)
-        return r.returncode, last_line(r.stderr or r.stdout)
+    tmpdir = tempfile.mkdtemp(prefix="lmc-send-") if folders else None
+    try:
+        if tmpdir:
+            files = [zip_folder(f, os.path.join(tmpdir, str(i))) if os.path.isdir(f) else f for i, f in enumerate(files)]
+            print(c(f"폴더 {len(folders)}개를 zip 으로 묶었습니다.", "90"))
+        total = sum(os.path.getsize(f) for f in files)
+        record_history("send", [p["name"] for p in peers], detail=f"{len(files)} files {total} bytes")
+        print(c(f"→ 파일 {len(files)}개({total / 1048576:.1f} MiB) 를 {', '.join(p['name'] for p in peers)} 로 보냅니다", "36"))
 
-    bad = 0
-    for peer, res in zip(peers, parallel_map(send, peers, SEND_WORKERS)):
-        rc, msg = res if isinstance(res, tuple) else (255, str(res))
-        bad += rc != 0
-        print(c(f"[{peer['name']}]", "36") + " " + (c("보냄", "32") if rc == 0 else c(f"실패({rc}) {msg}", "31")))
+        def send(peer: dict) -> tuple[int, str]:
+            try:
+                r = subprocess.run([exe, "file", "cp", *files, f"{peer['ip']}:"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+            except OSError as e:
+                return 255, str(e)
+            return r.returncode, last_line(r.stderr or r.stdout)
+
+        bad = 0
+        for peer, res in zip(peers, parallel_map(send, peers, SEND_WORKERS)):
+            rc, msg = res if isinstance(res, tuple) else (255, str(res))
+            bad += rc != 0
+            print(c(f"[{peer['name']}]", "36") + " " + (c("보냄", "32") if rc == 0 else c(f"실패({rc}) {msg}", "31")))
+    finally:
+        if tmpdir:  # 임시 zip 은 보낸 뒤 지운다
+            shutil.rmtree(tmpdir, ignore_errors=True)
     return 1 if bad else 0
+
+
+def zip_folder(folder: str, dest_dir: str) -> str:
+    """폴더를 <dest_dir>/<폴더이름>.zip 으로 묶어 그 경로를 돌려준다(폴더 이름이 압축 안의 맨 위 폴더가 된다)."""
+    import zipfile
+
+    folder = os.path.abspath(folder)
+    base = os.path.basename(folder.rstrip("\\/")) or "folder"
+    os.makedirs(dest_dir, exist_ok=True)
+    out_path = os.path.join(dest_dir, base + ".zip")
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, dirs, names in os.walk(folder):
+            rel = os.path.relpath(root, folder)
+            arc_root = base if rel == "." else os.path.join(base, rel)
+            if not dirs and not names:
+                z.write(root, arc_root + "/")  # 빈 폴더도 남긴다
+            for n in names:
+                z.write(os.path.join(root, n), os.path.join(arc_root, n))
+    return out_path
 
 
 def cmd_inbox(args: list[str]) -> int:
@@ -3897,17 +4081,48 @@ CLIP_TIMEOUT = 10.0
 # files 는 받는 쪽이 Taildrop 받기 완료를 최대 60초 기다린 뒤 답하므로 응답만 더 기다린다.
 CLIP_FILES_REPLY_TIMEOUT = 65.0
 CLIP_MAX_TEXT = 1 << 20
-CLIP_USAGE = "사용법: linkmycom clip <이름,...> [--text \"...\"] [--file <경로>...]"
+CLIP_MAX_IMAGE = 8 << 20  # 0.8.0: 이미지(image 종류, PNG) 최대 8 MiB
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+CLIP_USAGE = ("사용법: linkmycom clip [<이름,...>|all] [--text \"...\"|--text -] [--file <경로>...] [--image <파일.png>]"
+              "  (--text - 는 표준 입력에서 읽음)")
 
 
-def parse_clip_args(args: list[str]) -> tuple[list[str], str | None, list[str]]:
-    """'<이름,...> [--text ..] [--file ..]...' 을 (대상 이름들, 텍스트 또는 None, 파일들) 로."""
+def take_option(args: list[str], name: str) -> tuple[list[str], str | None]:
+    """'--name 값' 또는 '--name=값' 하나를 args 에서 빼 (나머지, 값 또는 None) 으로. 값이 없으면 die."""
+    rest: list[str] = []
+    value: str | None = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == name:
+            if i + 1 >= len(args):
+                die(f"{name} 뒤에 값이 없습니다. {CLIP_USAGE}")
+            value = args[i + 1]
+            i += 2
+            continue
+        if a.startswith(name + "="):
+            value = a[len(name) + 1:]
+        else:
+            rest.append(a)
+        i += 1
+    return rest, value
+
+
+def parse_clip_args(args: list[str], require_names: bool = True) -> tuple[list[str], str | None, list[str]]:
+    """'<이름,...> [--text ..] [--file ..]...' 을 (대상 이름들, 텍스트 또는 None, 파일들) 로.
+    require_names=False 면 이름을 빼도 된다(0.8.0: 마지막 대상을 쓴다)."""
     names: list[str] = []
     text: str | None = None
     files: list[str] = []
     i = 0
     while i < len(args):
         a = args[i]
+        if a == "--text" and (i + 1 >= len(args) or args[i + 1] == "-"):
+            # 0.8.0: 값이 없거나 '-' 면 표준 입력에서 읽는다. 타워가 글자를 명령줄(.cmd 를 거침) 대신 표준 입력으로 넘긴다.
+            data = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode("utf-8")
+            text = data.decode("utf-8", errors="replace")
+            i += 2
+            continue
         if a in ("--text", "--file"):
             if i + 1 >= len(args):
                 die(f"{a} 뒤에 값이 없습니다. {CLIP_USAGE}")
@@ -3926,7 +4141,7 @@ def parse_clip_args(args: list[str]) -> tuple[list[str], str | None, list[str]]:
         else:
             names += [n.strip() for n in a.split(",") if n.strip()]
         i += 1
-    if not names:
+    if not names and require_names:
         die(CLIP_USAGE)
     if text is not None and files:
         die("--text 와 --file 은 함께 쓸 수 없습니다.")
@@ -3938,18 +4153,59 @@ def clipboard_tool_missing() -> str:
             "--text \"...\" / --file <경로> 로 직접 주세요.")
 
 
-def read_local_clipboard() -> tuple[str, str | list[str]]:
-    """로컬 클립보드를 ('text', 문자열) 또는 ('files', 경로 목록) 으로 읽는다. 읽지 못하면 die."""
+def clipboard_image_png() -> bytes:
+    """Windows 가 아닌 곳의 클립보드 이미지를 PNG 바이트로(없으면 빈 바이트). 도구: pngpaste·osascript(Mac), wl-paste·xclip(Linux)."""
+    if platform.system() == "Darwin":
+        if shutil.which("pngpaste"):
+            cmd = ["pngpaste", "-"]
+        else:
+            import tempfile
+
+            fd, tmp = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            try:
+                subprocess.run(["osascript", "-e", "try", "-e", "set d to (the clipboard as «class PNGf»)",
+                                "-e", f'set f to open for access POSIX file "{tmp}" with write permission',
+                                "-e", "set eof f to 0", "-e", "write d to f", "-e", "close access f", "-e", "end try"],
+                               capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+                with open(tmp, "rb") as fh:
+                    return fh.read()
+            except (OSError, subprocess.TimeoutExpired):
+                return b""
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    elif os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        cmd = ["wl-paste", "--type", "image/png"]
+    elif shutil.which("xclip"):
+        cmd = ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]
+    else:
+        return b""
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return b""
+
+
+def read_local_clipboard() -> tuple[str, str | list[str] | bytes]:
+    """로컬 클립보드를 ('text', 문자열)·('files', 경로 목록)·('image', PNG 바이트) 로 읽는다. 읽지 못하면 die.
+    파일 목록 → 텍스트 → (텍스트가 비었을 때만) 이미지 순이다(0.8.0: 이미지)."""
     import base64
 
     system = platform.system()
     if system == "Windows":
-        # 파일 목록(FileDropList)을 먼저 보고, 없으면 텍스트. 코드 페이지에 흔들리지 않게 UTF-8 base64 로 받는다.
+        # 파일 목록(FileDropList)을 먼저 보고, 없으면 텍스트, 텍스트도 비었으면 이미지. 코드 페이지에 흔들리지 않게 UTF-8 base64 로 받는다.
         ps = ("$ErrorActionPreference = 'SilentlyContinue'\n"
               "$f = @(Get-Clipboard -Format FileDropList | Where-Object { $_ })\n"  # 없으면 @($null) 이 1개로 세지지 않게
               "$e = [Text.Encoding]::UTF8\n"
               "if ($f.Count -gt 0) { 'F' + [Convert]::ToBase64String($e.GetBytes((@($f | ForEach-Object { $_.FullName }) -join \"`n\"))) }\n"
-              "else { $t = Get-Clipboard -Raw; if ($null -eq $t) { $t = '' }; 'T' + [Convert]::ToBase64String($e.GetBytes([string]$t)) }\n")
+              "else { $t = Get-Clipboard -Raw; if ($null -eq $t) { $t = '' }\n"
+              "  if ($t -eq '') { Add-Type -AssemblyName System.Drawing; $i = Get-Clipboard -Format Image\n"
+              "    if ($i) { $m = New-Object IO.MemoryStream; $i.Save($m, [Drawing.Imaging.ImageFormat]::Png); 'I' + [Convert]::ToBase64String($m.ToArray()) }\n"
+              "    else { 'T' } }\n"
+              "  else { 'T' + [Convert]::ToBase64String($e.GetBytes([string]$t)) } }\n")
         try:
             r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encode_ps(ps)],
                                capture_output=True, text=True, encoding="ascii", errors="replace", timeout=20,
@@ -3957,6 +4213,11 @@ def read_local_clipboard() -> tuple[str, str | list[str]]:
         except (OSError, subprocess.TimeoutExpired) as e:
             die(f"클립보드를 읽지 못했습니다(PowerShell): {e}")
         line = last_line(r.stdout)
+        if line[:1] == "I":  # 이미지(PNG)
+            try:
+                return "image", base64.b64decode(line[1:])
+            except ValueError:
+                die("클립보드 이미지를 읽지 못했습니다(PowerShell 결과가 깨짐).")
         try:
             body = base64.b64decode(line[1:]).decode("utf-8") if line[:1] in ("F", "T") else None
         except ValueError:
@@ -3981,7 +4242,12 @@ def read_local_clipboard() -> tuple[str, str | list[str]]:
         r = subprocess.run(cmd, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         die(f"클립보드를 읽지 못했습니다({cmd[0]}): {e}")
-    return "text", r.stdout.decode("utf-8", "replace")
+    text = r.stdout.decode("utf-8", "replace")
+    if not text.strip():  # 글자가 비었으면 이미지만 들어 있을 수 있다
+        png = clipboard_image_png()
+        if png.startswith(PNG_MAGIC):
+            return "image", png
+    return "text", text
 
 
 def clip_sender_name() -> str:
@@ -3994,7 +4260,7 @@ def clip_message(kind: str, payload: bytes, sender: str | None = None) -> bytes:
     """규약 메시지 한 개(머리 줄 + payload)."""
     import hashlib
 
-    if kind not in ("text", "files"):
+    if kind not in ("text", "files", "image"):  # image: PNG 바이트(0.8.0, 앱 0.9.0 이상이 받음)
         raise ValueError(f"알 수 없는 종류 {kind}")
     head = f"LMCCLIP 1 {kind} {len(payload)} {hashlib.sha256(payload).hexdigest()} {sender or clip_sender_name()}\n"
     return head.encode("ascii") + payload
@@ -4042,14 +4308,35 @@ def send_clip(host: str, data: bytes, port: int | None = None, timeout: float = 
 
 def cmd_clip(cfg: dict, args: list[str]) -> int:
     """로컬 클립보드(또는 --text / --file)를 대상 PC 들의 LinkMyCom 트레이(21120)로 보낸다. 대상은 최대 3곳 병렬."""
-    names, text, files = parse_clip_args(args)
-    if text is not None:
+    args, image_path = take_option(args, "--image")
+    names, text, files = parse_clip_args(args, require_names=False)
+    if image_path and (text is not None or files):
+        die("--image 는 --text·--file 과 함께 쓸 수 없습니다.")
+    if image_path:
+        try:
+            value = Path(image_path).expanduser().read_bytes()
+        except OSError as e:
+            die(f"이미지 파일을 읽지 못했습니다: {e}")
+        if not value.startswith(PNG_MAGIC):
+            die("PNG 파일만 보낼 수 있습니다.")
+        kind = "image"
+    elif text is not None:
         kind, value = "text", text
     elif files:
         kind, value = "files", files
     else:
         kind, value = read_local_clipboard()
-    if kind == "files":
+    if not names:  # 0.8.0: 대상을 빼면 마지막 대상(state.last_clip_targets)
+        names = [n for n in (load_json(STATE_PATH).get("last_clip_targets") or []) if isinstance(n, str)]
+        if not names:
+            die(CLIP_USAGE + "\n마지막으로 보낸 대상이 아직 없습니다. 이름을 주세요.")
+        print(c(f"마지막 대상: {', '.join(names)}", "90"))
+    if kind == "image":
+        paths = []
+        payload = bytes(value)  # type: ignore[arg-type]
+        if len(payload) > CLIP_MAX_IMAGE:
+            die(f"이미지가 {len(payload)} 바이트로 8 MiB 를 넘습니다. 파일로 보내세요(linkmycom send).")
+    elif kind == "files":
         paths = [str(Path(p).expanduser()) for p in value]  # type: ignore[union-attr]
         missing = [p for p in paths if not os.path.isfile(p)]
         if missing:
@@ -4066,11 +4353,19 @@ def cmd_clip(cfg: dict, args: list[str]) -> int:
     blocks = ssh_config_blocks()
     peers: list[dict] = []
     for n in names:  # 모두 먼저 풀어 두고(모호하면 여기서 끝남) 보내기 시작한다.
-        p, _ = pick_cached(cfg, blocks, n)
-        if all(x["name"] != p["name"] for x in peers):
-            peers.append(p)
+        if n.lower() in ("all", "@all"):
+            # 0.8.0: 켜진 PC 전부(숨긴 장비 제외). 클립보드 수신 트레이는 Windows·macOS 앱에만 있다.
+            found = [p for p in ssh_capable(cached_peers()[0], cfg) if str(p.get("os")).lower() in ("windows", "macos")]
+        else:
+            found = [pick_cached(cfg, blocks, n)[0]]
+        for p in found:
+            if all(x["name"] != p["name"] for x in peers):
+                peers.append(p)
+    if not peers:
+        die("보낼 수 있는 켜진 PC 가 없습니다.")
     exe = tailscale_exe() if kind == "files" else ""
-    what = f"파일 {len(paths)}개" if kind == "files" else f"텍스트 {len(payload)}바이트"
+    what = (f"파일 {len(paths)}개" if kind == "files" else
+            f"이미지 {len(payload) / 1024:.0f} KiB" if kind == "image" else f"텍스트 {len(payload)}바이트")
     print(c(f"→ 클립보드({what}) 를 {', '.join(p['name'] for p in peers)} 로 보냅니다", "36"))
 
     def one(peer: dict) -> tuple[bool, str]:
@@ -4088,8 +4383,277 @@ def cmd_clip(cfg: dict, args: list[str]) -> int:
     for peer, res in zip(peers, parallel_map(one, peers, CLIP_WORKERS)):
         ok, msg = res if isinstance(res, tuple) else (False, str(res))
         bad += not ok
-        print(c(f"[{peer['name']}]", "36") + " " + (c("보냄", "32") if ok else c(f"실패: {msg}", "31")))
+        print(c(f"[{peer['name']}]", "36") + " " + (c("보냄", "32") if ok else c(f"실패: {clip_error_text(msg, kind)}", "31")))
+    if bad < len(peers):  # 마지막 대상 기억(clip 을 이름 없이 부를 때 씀)
+        state = load_json(STATE_PATH)
+        state["last_clip_targets"] = names
+        _save_state_quietly(state)
     return 1 if bad else 0
+
+
+def clip_error_text(msg: str, kind: str) -> str:
+    """수신기의 ERR 사유를 사람이 읽을 말로. 이미지는 0.8.x 앱이 모르는 종류라 거절하므로 앱 업데이트를 안내한다."""
+    if kind == "image" and re.search(r"(?i)unsupported|unknown|bad kind|invalid kind", msg or ""):
+        return f"상대 앱이 옛 판이라 이미지를 받지 못합니다(LinkMyCom 0.9.0 이상 필요, 앱 업데이트: linkmycom update --all). 응답: {msg}"
+    return msg
+
+
+# ---------------------------------------------------------------- go / ssh (0.8.0).
+
+GO_MENU = [("1", "화면"), ("2", "SSH"), ("3", "파일 보내기"), ("4", "클립보드 보내기"), ("5", "파일 전송 창")]
+GO_USAGE = ("사용법: linkmycom go <이름> [1-5]  (1 화면, 2 SSH, 3 파일 보내기, 4 클립보드 보내기, 5 파일 전송 창)\n"
+            "  숫자를 빼면 터미널에서 묻는다. 3 은 뒤에 보낼 파일을 줄 수 있다(예: linkmycom go pfl 3 a.txt).")
+
+
+def wt_exe() -> str | None:
+    """Windows Terminal 실행 파일(wt.exe). PATH 에 없으면 앱 실행 별칭 %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe. Windows 가 아니면 None."""
+    if os.name != "nt":
+        return None
+    found = shutil.which("wt")
+    if found:
+        return found
+    cand = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps", "wt.exe")
+    return cand if os.path.lexists(cand) else None  # 앱 실행 별칭은 exists() 가 False 일 수 있어 lexists
+
+
+def wt_tab_command(wt: str, name: str, launcher: list[str], extra: list[str] | None = None) -> list[str]:
+    """Windows Terminal 새 탭으로 'lmc <이름>' 을 여는 명령(워커 사이의 약속: wt -w 0 new-tab --title "<이름>" <lmc.cmd> <이름>)."""
+    return [wt, "-w", "0", "new-tab", "--title", name, *launcher, name, *(extra or [])]
+
+
+def cmd_ssh(cfg: dict, args: list[str]) -> int:
+    """linkmycom ssh <이름> [--tab] [-n] [ssh 인자...]: 접속. --tab 이면 Windows Terminal 새 탭으로, 없으면 지금 창에서."""
+    tab = "--tab" in args
+    dry = "-n" in args
+    rest = [a for a in args if a not in ("--tab", "-n")]
+    if not rest:
+        die("사용법: linkmycom ssh <이름> [--tab] [-n] [ssh 인자...]")
+    blocks = ssh_config_blocks()
+    peer, _ = pick_cached(cfg, blocks, rest[0])
+    if tab:
+        wt = wt_exe()
+        if wt:
+            cmd = wt_tab_command(wt, peer["name"], profile_launcher(), rest[1:])
+            if dry:
+                print(quote_cmd(cmd))
+                return 0
+            print(c(f"→ Windows Terminal 새 탭: {peer['name']}", "36"))
+            kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                            "creationflags": 0x00000008 | 0x00000200}
+            try:
+                subprocess.Popen(cmd, **kwargs)
+                return 0
+            except OSError as e:
+                warn(f"Windows Terminal 을 시작하지 못해 지금 창에서 접속합니다: {e}")
+        else:
+            warn("Windows Terminal(wt.exe)이 없어 지금 창에서 접속합니다.")
+    return connect(peer, cfg, blocks, rest[1:], None, None, None, dry)
+
+
+def cmd_go(cfg: dict, args: list[str]) -> int:
+    """linkmycom go <이름> [1-5]: 그 장비에 할 일을 숫자 하나로 고른다(1 화면, 2 SSH, 3 파일 보내기, 4 클립보드, 5 파일 전송 창)."""
+    if not args:
+        die(GO_USAGE)
+    name, rest = args[0], args[1:]
+    choice = rest[0] if rest and rest[0] in {k for k, _ in GO_MENU} else None
+    extra = rest[1:] if choice else rest
+    if choice is None:
+        if not sys.stdin.isatty():
+            die(GO_USAGE)
+        print(c(f"{name} 에서 할 일", "1"))
+        for k, label in GO_MENU:
+            print(f"  {k}. {label}")
+        try:
+            choice = input("번호: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 130
+        if choice not in {k for k, _ in GO_MENU}:
+            die(f"1~5 중에서 고르세요: {choice or '(빈 입력)'}")
+    blocks = ssh_config_blocks()
+    peer, peers = pick_cached(cfg, blocks, name)
+    if choice == "1":
+        return cmd_screen(peers, cfg, blocks, [peer["name"]])
+    if choice == "2":
+        return cmd_ssh(cfg, [peer["name"]])
+    if choice == "3":
+        files = list(extra)
+        if not files:
+            if not sys.stdin.isatty():
+                die("보낼 파일을 뒤에 주세요. 예: linkmycom go " + peer["name"] + " 3 a.txt")
+            try:
+                files = split_args(input("보낼 파일·폴더 경로(공백으로 나눔, 공백 있으면 따옴표): "))
+            except (EOFError, KeyboardInterrupt, ValueError):
+                return 130
+            if not files:
+                die("보낼 경로가 없습니다.")
+        return cmd_send(cfg, files + ["--to", peer["name"]])
+    if choice == "4":
+        return cmd_clip(cfg, [peer["name"]])
+    return cmd_screen(peers, cfg, blocks, [peer["name"], "--files"])
+
+
+# ---------------------------------------------------------------- Mac 원격 보조 (mac settings|vnc|restart-server, 0.8.0).
+
+MAC_BUNDLE_ID = "io.github.jekim14.LinkMyCom"
+MAC_PANE_URL = "x-apple.systempreferences:com.apple.preference.security?"
+# 이름 → (시스템 설정 창 앵커, 화면에 보일 이름)
+MAC_PANES = {"screen": ("Privacy_ScreenCapture", "화면 기록"), "accessibility": ("Privacy_Accessibility", "손쉬운 사용"),
+             "input": ("Privacy_ListenEvent", "입력 모니터링")}
+MAC_USAGE = ("사용법: linkmycom mac settings <이름> <screen|accessibility|input> [--watch]\n"
+             "       linkmycom mac vnc <이름>\n"
+             "       linkmycom mac restart-server <이름>\n"
+             "  <이름> 에 self 를 주면 이 Mac 에서 직접 실행한다.")
+# LaunchAgent 이름에서 label 을 정해 kickstart 하고, 안 되면 --server 프로세스를 끝내 launchd 가 다시 띄우게 한다.
+# 패턴의 [L] 은 pkill·pgrep 이 이 스크립트(bash -c) 자신의 명령줄에 걸리지 않게 하는 관용구다.
+MAC_RESTART_SCRIPT = r'''
+PLIST=/Library/LaunchAgents/io.github.jekim14.LinkMyCom_server.plist
+LABEL=$(basename "$PLIST" .plist)
+PAT='[L]inkMyCom.app/Contents/MacOS/LinkMyCom --server'
+if [ -f "$PLIST" ] && launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null; then echo "LMCMAC|KICKSTART|$LABEL"
+elif pkill -f "$PAT" 2>/dev/null; then echo "LMCMAC|PKILL|launchd restarts it"
+else echo "LMCMAC|NONE|no LaunchAgent and no running --server process"; exit 1; fi
+sleep 3
+if pgrep -f "$PAT" >/dev/null 2>&1; then echo "LMCMAC|RUNNING"; else echo "LMCMAC|NOTRUNNING"; exit 1; fi
+'''
+# 설정 창을 연 뒤 20초 동안 tccd 로그를 읽어 LinkMyCom 의 권한 판정이 바뀌는지 본다(mac settings --watch). sudo -n 이 되어야 한다.
+MAC_WATCH_SCRIPT = r'''
+if ! sudo -n true 2>/dev/null; then echo "LMCTCC|NOSUDO"; exit 0; fi
+OUT=$(mktemp /tmp/lmc-watch.XXXXXX)
+sudo -n log stream --info --debug --style compact --predicate '(subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "AUTHREQ" OR eventMessage CONTAINS[c] "linkmycom"))' > "$OUT" 2>/dev/null &
+STREAM=$!
+sleep 20
+sudo -n pkill -P $STREAM 2>/dev/null; sudo -n kill $STREAM 2>/dev/null
+echo "LMCTCC|BEGIN"
+ids=$(grep -a -i 'linkmycom' "$OUT" | grep -a -o 'msgID=[0-9.]*' | sort -u)
+for id in $ids; do grep -a -w -F "$id" "$OUT" | cut -c1-400 | head -12; done
+echo "LMCTCC|END"
+rm -f "$OUT"
+'''
+MAC_VNC_PORT = 5900
+
+
+def mac_run(cfg: dict, peer: dict | None, script: str, timeout: float = 60) -> tuple[int, str, str]:
+    """Mac 에서 bash 스크립트를 돌려 (종료 코드, stdout, stderr). peer 가 None 이면 이 Mac, 아니면 SSH 로."""
+    import shlex
+
+    if peer is None:
+        try:
+            r = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=timeout, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 255, "", str(e)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    return run_remote(peer, cfg, ssh_config_blocks(), ["bash -c " + shlex.quote(script)], timeout=timeout)
+
+
+def mac_target(cfg: dict, name: str) -> dict | None:
+    """mac 하위 명령의 대상. self·local·. 은 이 Mac(None), 그 밖은 macOS 인 피어(아니면 die)."""
+    if name in ("self", "local", "."):
+        if platform.system() != "Darwin":
+            die("이 PC 는 macOS 가 아닙니다. Mac 의 이름을 주세요.")
+        return None
+    peer, _ = pick_cached(cfg, ssh_config_blocks(), name)
+    if str(peer.get("os")).lower() != "macos":
+        die(f"{peer['name']} 은(는) macOS 가 아닙니다({peer.get('os')}).")
+    return peer
+
+
+def mac_vnc_viewers() -> list[tuple[str, list[str]]]:
+    """Windows 에 깔린 VNC 뷰어 후보 [(실행 파일, ip 앞에 둘 인수 형태 'plain'|'tight')]. 있는 것만."""
+    pf = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+    cands = []
+    for base in pf:
+        cands += [(os.path.join(base, "RealVNC", "VNC Viewer", "vncviewer.exe"), "plain"),
+                  (os.path.join(base, "TigerVNC", "vncviewer.exe"), "plain"),
+                  (os.path.join(base, "uvnc bvba", "UltraVNC", "vncviewer.exe"), "plain"),
+                  (os.path.join(base, "TightVNC", "tvnviewer.exe"), "tight")]
+    which = shutil.which("vncviewer")
+    if which:
+        cands.insert(0, (which, "plain"))
+    return [(p, [kind]) for p, kind in cands if os.path.isfile(p)]
+
+
+def mac_vnc_command(ip: str, system: str | None = None) -> list[str] | None:
+    """macOS 화면 공유(5900)로 들어가는 명령. Mac 은 open vnc://, Windows 는 설치된 VNC 뷰어, Linux 는 xdg-open. 없으면 None."""
+    system = system or platform.system()
+    if system == "Darwin":
+        return ["open", f"vnc://{ip}"]
+    if system == "Windows":
+        found = mac_vnc_viewers()
+        if not found:
+            return None
+        exe, (kind,) = found[0]
+        return [exe, f"-host={ip}", f"-port={MAC_VNC_PORT}"] if kind == "tight" else [exe, ip]
+    return ["xdg-open", f"vnc://{ip}"] if shutil.which("xdg-open") else None
+
+
+def cmd_mac(cfg: dict, args: list[str]) -> int:
+    """linkmycom mac settings|vnc|restart-server: Mac 에서 LinkMyCom 조작 권한을 켜는 일을 원격으로 돕는다."""
+    if len(args) < 2 or args[0] not in ("settings", "vnc", "restart-server"):
+        die(MAC_USAGE)
+    sub, rest = args[0], [a for a in args[1:] if a != "--watch"]
+    watch = "--watch" in args
+    if not rest:
+        die(MAC_USAGE)
+    if sub == "settings":
+        if len(rest) < 2 or rest[1] not in MAC_PANES:
+            die(MAC_USAGE)
+        peer = mac_target(cfg, rest[0])
+        anchor, label = MAC_PANES[rest[1]]
+        where = "이 Mac" if peer is None else peer["name"]
+        rc, out, err = mac_run(cfg, peer, f'open "{MAC_PANE_URL}{anchor}"', 30)
+        if rc != 0:
+            print(c(f"설정 창을 열지 못했습니다({where}): {last_line(err or out, '출력 없음')}", "31"), file=sys.stderr)
+            return 1
+        print(c(f"→ {where} 에서 시스템 설정 > 개인정보 보호 및 보안 > {label} 창을 열었습니다. 그 Mac 화면에서 LinkMyCom 을 켜세요.", "36"))
+        if not watch:
+            return 0
+        print("20초 동안 권한 변화를 지켜봅니다(sudo -n 필요)...")
+        rc, out, err = mac_run(cfg, peer, MAC_WATCH_SCRIPT, 60)
+        if "LMCTCC|NOSUDO" in out:
+            print("sudo 가 비밀번호를 물어 지켜보지 못했습니다. 켠 뒤: linkmycom doctor " + rest[0] + " --permissions")
+            return 0
+        seen = {r[0]: r for r in permission_rows(parse_tcc_log(out))} if parse_tcc_log(out) else {}
+        if not seen:
+            print("20초 안에 권한 판정이 로그에 잡히지 않았습니다(앱이 권한을 다시 묻지 않으면 안 보임). "
+                  f"켠 뒤: linkmycom doctor {rest[0]} --permissions")
+            return 0
+        for key, row in seen.items():
+            print(f"권한 판정 {TCC_PANE[key]}: {row[1]} {row[2]}")
+        return 0
+    if sub == "restart-server":
+        peer = mac_target(cfg, rest[0])
+        rc, out, err = mac_run(cfg, peer, MAC_RESTART_SCRIPT, 60)
+        marks = [l.split("|") for l in out.splitlines() if l.startswith("LMCMAC|")]
+        text = ", ".join("|".join(m[1:]) for m in marks) or last_line(err or out, "출력 없음")
+        if rc == 0 and any(m[1] == "RUNNING" for m in marks):
+            print(c(f"→ 앱 서버를 다시 띄웠습니다({text}).", "32"))
+            return 0
+        print(c(f"앱 서버를 다시 띄우지 못했습니다: {text}", "31"), file=sys.stderr)
+        return 1
+    # vnc
+    peer = mac_target(cfg, rest[0])
+    if peer is None:
+        die("vnc 는 다른 PC 에서 그 Mac 으로 들어갈 때 씁니다(이 Mac 의 이름이 아니라 대상 Mac 이름을 주세요).")
+    if not port_open(peer["ip"], MAC_VNC_PORT, 2.0):
+        warn(f"{peer['name']} 의 {MAC_VNC_PORT} 포트가 닫혀 있습니다. 그 Mac 의 시스템 설정 > 일반 > 공유 > 화면 공유를 켜세요"
+             "('linkmycom doctor " + peer["name"] + "' 의 macOS 화면 공유 줄).")
+    cmd = mac_vnc_command(peer["ip"])
+    if cmd is None:
+        # macOS 화면 공유는 Mac 계정 인증(보안 형식 30)만 받는다(2026-12-03 macmini 측정). RealVNC Viewer 는 이 방식을 지원한다.
+        print("VNC 뷰어를 찾지 못했습니다. Mac 계정으로 로그인하는 방식을 지원하는 RealVNC Viewer 를 설치한 뒤 다시 실행하거나 "
+              f"뷰어에서 {peer['ip']}:{MAC_VNC_PORT} 로 직접 접속하세요(Mac 사용자 이름과 암호로 로그인).", file=sys.stderr)
+        return 1
+    print(c(f"→ macOS 화면 공유로 {peer['name']} ({peer['ip']}) 에 접속합니다.", "36")
+          + " macOS 계정(Apple 인증)으로 로그인하며, 일부 VNC 뷰어는 이 인증을 지원하지 않습니다.")
+    try:
+        kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x00000008 | 0x00000200
+        subprocess.Popen(cmd, **kwargs)
+    except OSError as e:
+        die(f"VNC 뷰어를 시작하지 못했습니다: {e}")
+    return 0
 
 
 # ---------------------------------------------------------------- 포트 전달 (forward).
@@ -4508,8 +5072,8 @@ def plan_fixes(rows: list[tuple[str, str, str]], system: str | None = None) -> l
         return st.get(name) in levels
 
     plan: list[tuple[str, str]] = []
-    if bad("keys_task"):
-        plan.append(("keys_task", "일일 유지 작업(maintain, 키 갱신 포함) 다시 예약"))
+    if bad("keys_task") or bad("cli_auto"):  # cli_auto(0.8.0): CLI 자동 업데이트도 같은 일일 작업이 한다
+        plan.append(("keys_task", "일일 유지 작업(maintain: 키 갱신·CLI 자동 업데이트 포함) 다시 예약"))
     if bad("keys_refresh"):
         plan.append(("keys_refresh", "서명된 공개키 목록을 받아 authorized_keys 갱신"))
     if system == "Windows" and (bad("sshd", ("FAIL",)) or bad("firewall")):
@@ -4666,20 +5230,80 @@ def cmd_doctor_fix(cfg: dict, dry: bool = False, rows: list[tuple[str, str, str]
     return 1 if bad else 0
 
 
+def local_install_paths() -> list[str]:
+    """이 PC 의 CLI 설치본 후보(fleet update 와 같은 목록 + 지금 도는 파일). 실재하는 것만 쓰인다."""
+    paths = list(FLEET_INSTALL_PATHS["windows" if os.name == "nt" else "unix"].values())
+    here = str(Path(__file__).resolve())
+    return paths + ([here] if here not in paths else [])
+
+
+def installed_cli_versions(paths: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in paths:
+        p = os.path.expanduser(os.path.expandvars(raw))
+        try:
+            m = re.search(r'^__version__\s*=\s*["\']([^"\']+)', Path(p).read_text(encoding="utf-8", errors="replace"), re.M)
+        except OSError:
+            continue
+        if m:
+            out[p] = m.group(1)
+    return out
+
+
+def update_local_installs(cfg: dict) -> list[str]:
+    """일일 유지(maintain)가 부르는 CLI 자동 업데이트(0.8.0). 거울 최신 판이 이 PC 의 설치본 가운데 하나라도 낮으면
+    서명·SHA256 을 확인해 받은 뒤, 낮은 설치본만 원자적으로 바꾼다(.prev 남김, fleet update cli 와 같은 절차).
+    0.7.x 까지는 사람이 터미널에서 lmc 를 칠 때만 스스로 바뀌어, 아무도 치지 않는 PC 는 옛 판으로 남았다.
+    바뀐 것을 '경로: 옛->새' 로 돌려준다. 실패는 예외로 올린다."""
+    import io
+    from contextlib import redirect_stdout
+
+    paths = local_install_paths()
+    have = installed_cli_versions(paths)
+    if not have:
+        return []
+    repo = cfg.get("update_repo") or DEFAULT_REPO
+    rel = latest_release(repo, timeout=15)
+    remote = rel["tag_name"].lstrip("v")
+    if not remote or all(parse_version(v) >= parse_version(remote) for v in have.values()):
+        return []
+    src, remote = fetch_release_source(repo, rel)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        exec(compile(fleet_push_script(src, remote, list(have)), "<lmc-cli-update>", "exec"), {"__name__": "lmc_cli_update"})
+    return [f"{p}: {what}" for p, what in (l.split("|", 2)[1:] for l in buf.getvalue().splitlines()
+                                          if l.startswith("LMCPUSH|") and "->" in l)]
+
+
 def cmd_maintain(cfg: dict, args: list[str]) -> int:
-    """일일 예약 작업이 부르는 유지: 키 갱신 + 관리자 권한 없이 되는 복구(타워 시작) + 결과를 state['maintain'] 에 기록.
+    """일일 예약 작업이 부르는 유지: 키 갱신 + CLI 자동 업데이트(0.8.0) + 관리자 권한 없이 되는 복구(타워 시작)
+    + 결과를 state['maintain'] 에 기록.
 
     관리자 권한이 필요한 항목(sshd·방화벽·SSH 포트)은 고치지 않고 적어 두었다가 다음 대화형 실행 때 알린다.
     """
     quiet = "--quiet" in args
     if "-n" in args or "--dry-run" in args:
-        print("할 일: 공개키 목록 갱신(keys refresh), 점검 후 꺼진 타워 시작, 관리자 권한이 필요한 항목은 기록만"
-              " (~/.tssh/state.json 의 maintain).")
+        print("할 일: 공개키 목록 갱신(keys refresh), CLI 설치본 자동 업데이트(auto_update_apply 가 켜져 있을 때),"
+              " lmc profiles 로 만든 터미널 프로필 다시 쓰기(있을 때만), 점검 후 꺼진 타워 시작,"
+              " 관리자 권한이 필요한 항목은 기록만 (~/.tssh/state.json 의 maintain).")
         return 0
     done: list[str] = []
     errors: list[str] = []
     n = refresh_keys(cfg, quiet=True)
     (done if n >= 0 else errors).append(f"keys_refresh {n}" if n >= 0 else "keys_refresh")
+    if cfg.get("auto_update_check", True) and cfg.get("auto_update_apply", True):
+        try:
+            changed = update_local_installs(cfg)
+            if changed:
+                done.append("cli_update " + "; ".join(changed))
+        except Exception as e:  # noqa: BLE001 - 업데이트 실패가 키 갱신·복구를 막지 않는다
+            errors.append(f"cli_update {str(e)[:120]}")
+    try:  # 0.8.0: lmc profiles 로 만든 터미널 프로필이 있으면 새 장비 목록으로 다시 쓴다
+        refreshed = refresh_profiles()
+        if refreshed:
+            done.append("profiles " + ", ".join(refreshed))
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"profiles {str(e)[:120]}")
     try:
         rows = local_doctor_rows()
     except SystemExit:
@@ -5358,7 +5982,7 @@ def local_time_text(stamp: str) -> str:
     return t.astimezone().strftime("%m-%d %H:%M")
 
 
-def cli_auto_update_text(cfg: dict, state: dict) -> str:
+def cli_auto_update_text(cfg: dict, state: dict, rows: list[tuple[str, str, str]] | None = None) -> str:
     if not cfg.get("auto_update_check", True):
         mode = "꺼짐"
     elif cfg.get("auto_update_apply", True):
@@ -5366,6 +5990,16 @@ def cli_auto_update_text(cfg: dict, state: dict) -> str:
     else:
         mode = "하루 한 번 확인만"
     parts = [mode]
+    # 0.8.0: 일일 유지 작업(CLI 매일)의 유무와 마지막 결과(state.maintain)
+    cli_row = next((s for n, s, _ in (rows or []) if n == "cli_auto"), None)
+    if cli_row == "OK":
+        parts.append("CLI 매일(일일 유지)")
+    elif cli_row:
+        parts.append("매일 유지 작업 없음(linkmycom doctor --fix)")
+    mt = state.get("maintain") if isinstance(state.get("maintain"), dict) else {}
+    if mt.get("time"):
+        bad = [str(e) for e in (mt.get("errors") or []) if str(e).startswith("cli_update")]
+        parts.append("마지막 유지 " + local_time_text(mt["time"]) + (" CLI 오류 " + bad[0][:60] if bad else ""))
     if state.get("last_update_check"):
         parts.append("마지막 확인 " + local_time_text(state["last_update_check"]))
     if state.get("update_available"):
@@ -5376,7 +6010,7 @@ def cli_auto_update_text(cfg: dict, state: dict) -> str:
 
 
 STATUS_TASK_ROWS = {"task_tower": TOWER_TASK_NAME, "task_tower_update": "LinkMyCom-TowerUpdate",
-                    "task_native_update": "LinkMyCom-NativeUpdate"}
+                    "task_native_update": "LinkMyCom-NativeUpdate", "cli_auto": SCHEDULE_TASK_NAME}
 
 
 def status_next(disk: dict | None, updater: dict | None, tasks_missing: list[str]) -> list[str]:
@@ -5402,7 +6036,7 @@ def status_data(cfg: dict, latest: dict[str, str], peers: list[dict],
     rows = rows or []
     state = load_json(STATE_PATH)
     vers = local_component_versions()
-    auto = {"cli": cli_auto_update_text(cfg, state)}
+    auto = {"cli": cli_auto_update_text(cfg, state, rows)}
     for comp, path in update_state_paths().items():
         auto[comp] = read_update_state(path)
     online = [p for p in peers if p.get("online") and p.get("os") not in MOBILE_OS]
@@ -6211,6 +6845,41 @@ def cmd_profiles(cfg: dict, args: list[str]) -> int:
     return 0
 
 
+def profile_guids(data: dict) -> set[str]:
+    """프로필 파일(Windows Terminal 조각의 profiles, iTerm 의 Profiles)에 들어 있는 guid 집합."""
+    items = data.get("profiles") or data.get("Profiles") or []
+    return {str(p.get("guid") or p.get("Guid")) for p in items if isinstance(p, dict)}
+
+
+def refresh_profiles() -> list[str]:
+    """일일 유지(0.8.0): 'lmc profiles' 로 만든 관리 프로필 파일이 이미 있을 때만, 장비 목록이 바뀌었으면 새 목록으로 다시 쓴다.
+    관리 표시(linkmycomManaged)가 없는 파일·없는 파일은 건드리지 않는다. 바뀐 종류를 'wt 12'(프로필 수) 꼴로 돌려준다."""
+    existing: list[tuple[str, Path, dict]] = []
+    for kind in ("wt", "iterm"):
+        path = profile_path(kind)
+        try:
+            old = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else None
+        except (OSError, ValueError):
+            old = None
+        if isinstance(old, dict) and old.get("linkmycomManaged") == PROFILE_MARK:
+            existing.append((kind, path, old))
+    if not existing:
+        return []
+    try:
+        peers, _ = cached_peers()
+    except SystemExit:
+        return []
+    launcher = profile_launcher()
+    changed: list[str] = []
+    for kind, path, old in existing:
+        data = wt_fragment(peers, launcher) if kind == "wt" else iterm_profiles(peers, launcher)
+        if profile_guids(data) == profile_guids(old):
+            continue
+        write_managed_profile(path, data)
+        changed.append(f"{kind} {len(profile_guids(data))}")
+    return changed
+
+
 # ---------------------------------------------------------------- 들어온 SSH 접속 기록 (audit, C6).
 
 AUDIT_RE = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: (\S+) (SHA256:[A-Za-z0-9+/=]+))?")
@@ -6827,9 +7496,10 @@ COMMAND_HELP = {
                "  접속 기록(~/.tssh/history.jsonl: connect·screen·send·exec·forward·fleet update/rollback)을 표로. 최근 100줄.\n"
                "  선택기의 '최근 접속 5대' 도 이 기록에서 고른다.",
     "maintain": "linkmycom maintain [--quiet] [-n]\n"
-                "  일일 예약 작업(LinkMyCom-KeysRefresh 등, setup 이 등록)이 부르는 유지: 공개키 목록 갱신 + 관리자 권한 없이 되는\n"
-                "  복구(꺼진 타워 시작) + 결과를 ~/.tssh/state.json 의 maintain 에 기록. sshd·방화벽처럼 관리자 권한이 필요한\n"
-                "  항목은 고치지 않고 적어 두었다가 다음 대화형 실행 때 'linkmycom doctor --fix' 를 안내한다.",
+                "  일일 예약 작업(LinkMyCom-KeysRefresh 등, setup 이 등록)이 부르는 유지: 공개키 목록 갱신 + CLI 설치본 자동 업데이트\n"
+                "  (0.8.0, 서명 확인 뒤 낮은 설치본만 교체) + lmc profiles 로 만든 터미널 프로필 다시 쓰기(0.8.0, 있을 때만, 장비가\n"
+                "  바뀌었을 때) + 관리자 권한 없이 되는 복구(꺼진 타워 시작) + 결과를 ~/.tssh/state.json 의 maintain 에 기록.\n"
+                "  sshd·방화벽처럼 관리자 권한이 필요한 항목은 고치지 않고 적어 두었다가 다음 대화형 실행 때 'linkmycom doctor --fix' 를 안내한다.",
     "hostkey": "linkmycom hostkey reset <이름> [--yes] [-n]\n"
                "  'Host key verification failed' 때: known_hosts 의 그 PC 항목(IP·DNS·이름)을 지우고 ssh-keyscan 으로 받은 키의\n"
                "  지문을 보인 뒤 확인을 받아 다시 등록한다. 비대화형은 --yes 가 있어야 등록, -n 은 명령만 출력.\n"
@@ -6873,11 +7543,14 @@ COMMAND_HELP = {
              "  들어온 SSH 접속(sshd 의 Accepted 로그: Windows OpenSSH/Operational 이벤트, macOS log show, Linux journalctl·auth.log)\n"
              "  을 모아 키 지문을 게시된 키 목록·authorized_keys 의 주석으로, 접속 주소를 장비 이름으로 풀어 '누가·언제·어디서' 표로.\n"
              "  이름을 빼면 이 PC, all 은 이 PC 와 온라인 PC 전부(병렬). 로그를 읽을 권한이 없으면 비어 보일 수 있다.",
-    "clip": "linkmycom clip <이름,...> [--text \"...\"] [--file <경로>...]\n"
+    "clip": "linkmycom clip [<이름,...>|all] [--text \"...\"] [--file <경로>...] [--image <파일.png>]\n"
             "  이 PC 의 클립보드(Windows Get-Clipboard, 파일 목록이면 files / macOS pbpaste / Linux wl-paste·xclip)나\n"
             "  --text·--file 을 그 PC 들의 LinkMyCom 앱 트레이(TCP 21120, 앱 0.6.0 이상)로 보낸다. 대상은 최대 3곳 병렬,\n"
             "  10초 시간 제한. 파일은 Taildrop 으로 먼저 보내고 이름 목록을 보내면 받는 쪽이 클립보드 파일 목록으로 올린다.\n"
-            "  텍스트는 1 MiB 까지.",
+            "  텍스트는 1 MiB 까지.\n"
+            "  0.8.0: 클립보드에 글자가 없고 이미지만 있으면 PNG 로 보낸다(image 종류, 8 MiB 까지, 앱 0.9.0 이상이 받음.\n"
+            "  옛 앱은 거절하므로 앱 업데이트를 안내). --image <파일.png> 로 파일을 직접 줄 수도 있다. 이름을 빼면 마지막 대상\n"
+            "  (~/.tssh/state.json 의 last_clip_targets), all 은 켜진 Windows·macOS PC 전부(숨긴 장비 제외).",
     "version": "linkmycom version\n  버전 출력.",
     "help": "linkmycom help [명령]\n  전체 도움말, 또는 그 명령의 도움말.",
     "completion": "linkmycom completion powershell|bash|zsh\n  자동 완성 스크립트를 출력한다. 예:\n"
@@ -6887,7 +7560,7 @@ COMMAND_HELP = {
               "  CLI·타워·화면공유 앱 버전, PATH 의 lmc, 타워 실행, 화면공유 서비스·21118, 마지막 키 갱신·갱신 예약,\n"
               "  클립보드 수신 21120(트레이), 자동 업데이트(예약 작업 LinkMyCom-NativeUpdate·TowerUpdate / launchd\n"
               "  com.linkmycom.native-update 와 update-state.json 의 마지막 결과)를 OK/FAIL 표로.\n"
-              "  이름을 주면 그 PC 에 같은 점검을 ssh 로 보낸다. --all 은 이 PC 와 온라인 PC 전부를 병렬(5대씩)로 점검해\n"
+              "  이름을 주면 그 PC 에 같은 점검을 ssh 로 보낸다. --all 은 이 PC 와 온라인 PC 전부를 병렬(8대씩)로 점검해\n"
               "  한 표(행 = PC)로 보이고, --json 은 그 결과를 JSON 으로 출력한다(이름을 줄 때·이 PC 도 --json 은\n"
               "  {name, ip, os, rows:[[점검, 상태, 내용]], error}). FAIL 이나 접속 실패가 있으면 종료 코드 1.\n"
               "  원격 Windows 에 파이썬이 없으면 PowerShell 만으로 sshd·방화벽·버전·21118 을 점검한다.\n"
@@ -6902,9 +7575,16 @@ COMMAND_HELP = {
               "  0.7.0 점검 줄: 예약 작업 3종(Tower·TowerUpdate·NativeUpdate)과 키 갱신 작업을 따로, 디스크 여유(2 GB 미만 WARN),\n"
               "  업데이터 프로세스(Update-LinkMyCom.ps1·Update-Native.ps1·Update-Native-Mac.sh 가 30분 넘게 돌면 stuck WARN),\n"
               "  macOS 는 Tailscale.app 과 Homebrew tailscaled 를 설치별로(둘 다 로그인돼 있으면 WARN)와 권한 안내 한 줄.\n"
-              "  --permissions: macOS 에서 LinkMyCom 을 잠깐 열고(약 20초) sudo 로 tccd 로그(AUTHREQ)를 읽어 화면 기록·손쉬운 사용·\n"
-              "  입력 모니터링을 OK/WARN 으로 판정한다. 이름을 주면 그 Mac 에서(원격 sudo -n 이 될 때). sudo 가 비밀번호를 물으면\n"
-              "  아무것도 실행하지 않고 안내만 한다. 이 명령이 띄운 log stream 과 앱 창만 닫고 화면공유 서비스는 건드리지 않는다.\n"
+              "  --permissions: macOS 에서 sudo 로 tccd 로그(AUTHREQ)를 읽어 화면 기록·손쉬운 사용·입력 모니터링을 OK/WARN 으로\n"
+              "  판정한다(0.8.0: 최근 5분 로그에 판정이 있으면 앱을 열지 않고, 없으면 LinkMyCom 을 잠깐 열어 약 20초). 이름을 주면\n"
+              "  그 Mac 에서(원격 sudo -n 이 될 때). sudo 가 비밀번호를 물으면 아무것도 실행하지 않고 안내만 한다. 이 명령이 띄운\n"
+              "  log stream 과 앱 창만 닫고 화면공유 서비스는 건드리지 않는다.\n"
+              "  0.8.0 '옛 서명 기록' 줄: 앱을 다시 설치하면 ad-hoc 서명의 cdhash 가 바뀌는데 tccd 가 옛 cdhash 로 LinkMyCom 을\n"
+              "  거절(status -67050)하면 그 사실을 보인다. --permissions --fix 는 그 서비스만 tccutil reset 하고 그 설정 창을 연다\n"
+              "  (--yes 가 없으면 묻는다. --json 과는 함께 못 씀). 권한을 켠 뒤 'linkmycom mac restart-server <이름>'.\n"
+              "  Mac 줄 'macOS 화면 공유(5900)': 켜져 있으면 LinkMyCom 조작이 안 될 때 그 화면으로 들어가 권한을 켤 수 있다.\n"
+              "  CLI 자동 업데이트(매일) 줄: 일일 유지 작업(LinkMyCom-KeysRefresh / launchd)이 있는지와 마지막 유지 결과. 없으면 WARN,\n"
+              "  --fix 가 다시 예약한다.\n"
               "  disk·updater 줄은 --json 의 rows 에 들어 있고 disk·updater 키로도 보인다.",
     "exec": "linkmycom exec <이름|이름,이름|all> [--timeout 초] [--os windows|macos|linux] [--ps] -- <명령...>\n"
             "  BatchMode SSH 로 여러 PC 에 같은 명령을 병렬 실행하고 줄마다 '[이름] ' 을 붙여 출력한다. '--' 뒤는 그대로 넘긴다.\n"
@@ -6925,8 +7605,24 @@ COMMAND_HELP = {
              "  원격 PC 에서 'doctor --fix --no-admin'(관리자 권한 없는 복구: 키 갱신 예약·키 갱신·꺼진 타워 시작·타워 예약 작업 등록)을\n"
              "  돌리고 PC 별 결과 표를 보인다. CLI 0.7.0 미만 PC 는 건너뛴다. -n 은 각 PC 의 할 일만.\n"
              "linkmycom fleet rollback <이름|이름,이름|all> cli [-n]\n  fleet update 가 남긴 .prev 로 그 PC 들의 CLI 설치본을 되돌린다.",
-    "send": "linkmycom send <파일...> --to <이름,이름,...>\n"
-            "  Taildrop(tailscale file cp)으로 보낸다. 대상마다 한 번에 모든 파일, 대상은 최대 3곳 병렬. 실패는 대상별로 표시.",
+    "send": "linkmycom send <파일·폴더...> --to <이름,이름,...> [--no-zip] [--force]\n"
+            "  Taildrop(tailscale file cp)으로 보낸다. 대상마다 한 번에 모든 파일, 대상은 최대 3곳 병렬. 대상마다 결과 한 줄.\n"
+            "  0.8.0: 폴더는 zip 으로 묶어 보내고(임시 zip 은 보낸 뒤 지움, --no-zip 이면 거부), 꺼진 PC 는 건너뛴다(--force 로 보냄).",
+    "go": "linkmycom go <이름> [1-5] [파일...]\n"
+          "  그 장비에서 할 일을 숫자 하나로 고른다: 1 화면, 2 SSH, 3 파일 보내기(Taildrop), 4 클립보드 보내기, 5 파일 전송 창.\n"
+          "  숫자를 빼면 터미널에서 묻고, 비대화형이면 사용법만 낸다. 3 은 뒤에 보낼 파일을 줄 수 있다(linkmycom go pfl 3 a.txt).",
+    "ssh": "linkmycom ssh <이름> [--tab] [-n] [ssh 인자...]\n"
+           "  이름으로 접속한다(linkmycom <이름> 과 같다. 이름이 하위 명령과 겹쳐도 됨). --tab 은 Windows Terminal 새 탭\n"
+           "  (wt -w 0 new-tab --title <이름> lmc <이름>)으로 열고, wt.exe 가 없거나 Windows 가 아니면 지금 창에서 접속한다. -n 은 명령만 출력.",
+    "mac": "linkmycom mac settings <이름> <screen|accessibility|input> [--watch]\n"
+           "  원격 Mac 에 시스템 설정 > 개인정보 보호 및 보안의 그 창(화면 기록·손쉬운 사용·입력 모니터링)을 열고 연 창 이름을\n"
+           "  알린다. --watch 는 20초 동안 tccd 로그(sudo -n)를 지켜보다 LinkMyCom 의 권한 판정이 잡히면 알린다.\n"
+           "linkmycom mac vnc <이름>\n"
+           "  macOS 화면 공유(5900, Apple 계정 인증만)로 들어간다. Mac 은 open vnc://, Windows 는 설치된 VNC 뷰어, 없으면 안내.\n"
+           "  LinkMyCom 조작 권한이 꺼져 있어 앱으로는 설정 창을 못 켤 때 이 화면으로 들어가 권한을 켠다.\n"
+           "linkmycom mac restart-server <이름>\n"
+           "  그 Mac 의 앱 서버(--server)를 launchctl kickstart -k gui/<uid>/io.github.jekim14.LinkMyCom_server 로 다시 띄운다\n"
+           "  (안 되면 --server 프로세스를 끝내 launchd 가 다시 띄우게 함). 권한을 켠 뒤 반영할 때 쓴다. <이름> 에 self 는 이 Mac.",
     "inbox": "linkmycom inbox [폴더] [--wait]\n  Taildrop 으로 받은 파일을 폴더(기본 ~/Downloads)로 옮긴다(같은 이름은 번호를 붙임).\n"
              "  --wait: 받은 파일이 없으면 올 때까지 기다림. macOS 는 앱이 Downloads 에 바로 두므로 안내만 한다.",
     "forward": "linkmycom forward <이름> [<로컬포트:원격포트>|<로컬포트:원격호스트:원격포트> ...] [--bg] [-n]\n"
@@ -6961,18 +7657,21 @@ COMPLETION_WORDS = {
     "sessions": ["list", "close", "-n"],
 }
 HOST_COMMANDS = ["set", "unset", "resolve", "screen", "display", "doctor", "exec", "forward", "send", "clip",
-                 "history", "hostkey", "open", "cp", "wake", "audit", "hide", "unhide", "forget"]
+                 "history", "hostkey", "open", "cp", "wake", "audit", "hide", "unhide", "forget", "go", "ssh", "mac"]
 # 호스트 이름과 함께 옵션도 완성하는 명령.
 COMPLETION_HOST_FLAGS = {
     "screen": ["--gather", "--files", "--terminal", "--forward"],
-    "doctor": ["--all", "--json", "--fix", "-n", "--no-admin", "--permissions"],
+    "doctor": ["--all", "--json", "--fix", "-n", "--no-admin", "--permissions", "--yes"],
+    "go": ["1", "2", "3", "4", "5"],
+    "ssh": ["--tab", "-n"],
+    "mac": ["settings", "vnc", "restart-server", "screen", "accessibility", "input", "--watch"],
     "forget": ["-n"],
     "exec": ["all", "--timeout", "--os", "--ps", "--"],
     "forward": ["-n", "--bg", "list", "stop"],
     "history": ["--since"],
     "hostkey": ["reset", "--yes", "-n"],
-    "send": ["--to"],
-    "clip": ["--text", "--file"],
+    "send": ["--to", "--no-zip", "--force"],
+    "clip": ["all", "--text", "--file", "--image"],
     "open": ["-n"],
     "cp": ["-r", "-n"],
     "wake": ["--via", "-n"],
@@ -7149,6 +7848,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_unhide(cfg, argv[1:])
     if sub == "forget":
         return cmd_forget(cfg, argv[1:])
+    if sub == "go":
+        return cmd_go(cfg, argv[1:])
+    if sub == "ssh":
+        return cmd_ssh(cfg, argv[1:])
+    if sub == "mac":
+        return cmd_mac(cfg, argv[1:])
 
     blocks = ssh_config_blocks()
     # 이름 하나로 끝나는 명령(resolve·screen·display·접속)은 45초 캐시를 먼저 쓰고, 목록·선택기·export·set 은 바로 읽는다.

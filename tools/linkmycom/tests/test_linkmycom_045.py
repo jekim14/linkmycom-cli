@@ -219,6 +219,7 @@ class DoctorScriptTests(unittest.TestCase):
         # 0.5.0: fleet status 의 '자동 업데이트' 열을 위해 --versions 에도 auto_update 줄이 붙는다(Windows·macOS).
         if os.name == "nt" or sys.platform == "darwin":
             want.append("auto_update")
+        want.append("cli_auto")  # 0.8.0: 일일 유지 작업(CLI 자동 업데이트) 줄이 모든 OS 의 --versions 에 붙는다
         # 0.7.0: 예약 작업 3종(Windows), 디스크 여유, 업데이터 프로세스 줄이 --versions 에도 붙는다(fleet status·status 가 읽음).
         if os.name == "nt":
             want += ["task_tower", "task_tower_update", "task_native_update"]
@@ -496,23 +497,22 @@ class ScreenForwardTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             linkmycom.parse_screen_args(["pfl", "--files", "--terminal"])
 
-    def test_screen_launches_viewer_before_gather_finishes(self):
+    def test_screen_launches_viewer_then_detached_gather_without_waiting(self):
+        # 0.8.0 C8: 모으기는 분리된 프로세스(lmc display <이름> gather)로 띄우고 기다리지 않는다(이전엔 스레드 join).
         events = []
 
-        def slow_gather(peers, cfg, blocks, args):
-            time.sleep(0.5)
-            events.append("gather-done")
-
         def popen(cmd, **kw):
-            events.append(("viewer", cmd[1], cmd[2]))
+            events.append(cmd)
             return mock.Mock()
 
-        with mock.patch.object(linkmycom, "cmd_display", side_effect=slow_gather), \
+        with mock.patch.object(linkmycom, "cmd_display") as display, \
                 mock.patch.object(linkmycom, "screen_app_exe", return_value="app.exe"), \
                 mock.patch.object(linkmycom.subprocess, "Popen", side_effect=popen), redirect_stdout(io.StringIO()):
             rc = linkmycom.cmd_screen(PEERS, {"hosts": {}}, [], ["pfl", "--gather", "--terminal"])
         self.assertEqual(rc, 0)
-        self.assertEqual(events, [("viewer", "--terminal", "100.1.1.1"), "gather-done"])  # 뷰어 먼저, 모으기는 기다려 끝냄
+        display.assert_not_called()
+        self.assertEqual(events[0], ["app.exe", "--terminal", "100.1.1.1"])  # 뷰어 먼저
+        self.assertEqual(events[1][-3:], ["display", "pfl", "gather"])
 
     def test_forward_spec_and_command(self):
         self.assertEqual(linkmycom.parse_forward_spec("8080:80"), "8080:127.0.0.1:80")

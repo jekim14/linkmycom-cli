@@ -71,7 +71,7 @@ class TempHome(unittest.TestCase):
 
 class BasicsTests(unittest.TestCase):
     def test_version_and_command_tables(self):
-        self.assertEqual(linkmycom.__version__, "0.8.0")
+        self.assertEqual(linkmycom.__version__, "0.8.1")
         for sub in ("hide", "unhide", "forget"):
             self.assertIn(sub, linkmycom.SUBCOMMANDS)
             self.assertIn(sub, linkmycom.COMMAND_HELP)

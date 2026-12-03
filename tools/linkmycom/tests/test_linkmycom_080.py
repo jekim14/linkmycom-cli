@@ -91,6 +91,15 @@ def peer_map(*peers):
     return lambda cfg, blocks, name: (table[name], list(peers))
 
 
+class MacNativeUpdateStartTests(unittest.TestCase):
+    def test_mac_updater_is_started_through_launchd_first(self):
+        # SSH 세션에서 nohup 으로 띄운 업데이터는 세션과 함께 꺼졌다(2026-12-03). launchd 작업이 있으면 그것을 kickstart 한다.
+        cmd = linkmycom.component_update_command("native", "macOS")
+        self.assertIn("launchctl kickstart", cmd)
+        self.assertIn("com.linkmycom.native-update", cmd)
+        self.assertLess(cmd.index("launchctl kickstart"), cmd.index("nohup"))   # 작업이 없을 때만 예전 방식
+
+
 class ClipTextFromStdinTests(unittest.TestCase):
     def test_text_without_a_value_or_dash_reads_stdin(self):
         # 타워(0.7.0)는 'clip <이름> --text' 로 부르고 글자를 표준 입력으로 넘긴다(명령줄·.cmd 를 거치지 않게).
@@ -104,7 +113,7 @@ class ClipTextFromStdinTests(unittest.TestCase):
 
 class VersionAndHelpTests(unittest.TestCase):
     def test_version_commands_help_and_completion(self):
-        self.assertEqual(linkmycom.__version__, "0.8.0")
+        self.assertEqual(linkmycom.__version__, "0.8.1")
         for sub in ("go", "ssh", "mac"):
             self.assertIn(sub, linkmycom.SUBCOMMANDS)
             self.assertIn(sub, linkmycom.COMMAND_HELP)

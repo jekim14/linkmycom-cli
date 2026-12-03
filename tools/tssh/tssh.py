@@ -93,7 +93,7 @@ from pathlib import Path
 
 # difflib·tempfile·threading·urllib.request·concurrent.futures 는 쓰는 함수 안에서 늦게 임포트한다(시작 시간 절약).
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 # linkmycom(옛 tssh)은 LinkMyCom 저장소(jekim14/linkmycom, 비공개)의 tools/linkmycom 에서 개발하고, 공개 거울 저장소
 # jekim14/linkmycom-cli(옛 jekim14/tssh)의 같은 경로로 배포한다. 거울은 옛 설치본을 위해 tools/tssh/ 에도 같은 파일을 둔다. 업데이트·공개키 목록·설치 스크립트는 인증 없이 받을 수 있는 거울에서 가져온다.
@@ -6191,8 +6191,13 @@ def component_update_command(what: str, os_name: str) -> str:
             ]
         lines.append("'LMCUPD|missing|' + $t")
         return "powershell -NoProfile -NonInteractive -EncodedCommand " + encode_ps("\n".join(lines) + "\n")
+    # 0.8.0: launchd 작업(com.linkmycom.native-update)이 있으면 kickstart 로 시작한다. SSH 세션에서 nohup 으로 떼어 놓은
+    # 업데이터는 세션이 끝날 때 함께 꺼져 기록도 남기지 못했다(macmini, 2026-12-03 실측: nohup 0건, kickstart 는 바로 'ok').
     return ('f="$HOME/Library/Application Support/LinkMyCom/Update-Native-Mac.sh"; '
-            'if [ -f "$f" ]; then nohup /bin/bash "$f" --auto >/dev/null 2>&1 </dev/null & '
+            'L=com.linkmycom.native-update; '
+            'if [ -f "$HOME/Library/LaunchAgents/$L.plist" ] && launchctl kickstart "gui/$(id -u)/$L" 2>/dev/null; then '
+            'echo "LMCUPD|started|launchd $L"; '
+            'elif [ -f "$f" ]; then nohup /bin/bash "$f" --auto >/dev/null 2>&1 </dev/null & '
             'echo "LMCUPD|started|Update-Native-Mac.sh"; else echo "LMCUPD|missing|Update-Native-Mac.sh"; fi')
 
 

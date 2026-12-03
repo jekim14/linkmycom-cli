@@ -99,6 +99,10 @@ GitHub 계정만으로는 신뢰가 부족하므로 0.4.4 부터 목록에 서�
 
 확인 순서는 서명 → SHA256 → `compile()` 문법 → 버전이며, 하나라도 어긋나면 설치된 파일을 그대로 둡니다. 받은 바이트를 그대로 써서 교체합니다. 같은 거울의 sha256 은 무결성만 보장하므로 진본성은 서명이 맡습니다.
 
+0.8.1 에서 고친 것.
+
+- `fleet update native` 가 Mac 에서 업데이터를 SSH 세션 안에 띄워 세션과 함께 꺼지던 문제. launchd 작업(`com.linkmycom.native-update`)이 있으면 그것을 시작한다.
+
 0.8.0 에서 바뀐 것.
 
 - 일일 유지(`maintain`, 예약 작업 `LinkMyCom-KeysRefresh`·Mac launchd)가 이 PC 의 CLI 설치본 전부를 서명 확인 뒤 최신으로 바꿉니다. 아무도 터미널에서 `lmc` 를 치지 않는 PC 도 옛 판으로 남지 않습니다. `doctor`·`status`·`fleet status` 의 자동 업데이트에 "CLI 매일"이 들어가고, 작업이 없으면 WARN 이며 `doctor --fix` 가 다시 예약합니다. 터미널 프로필(`lmc profiles`)이 있으면 장비가 바뀔 때 다시 씁니다.

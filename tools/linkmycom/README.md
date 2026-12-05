@@ -99,6 +99,10 @@ GitHub 계정만으로는 신뢰가 부족하므로 0.4.4 부터 목록에 서�
 
 확인 순서는 서명 → SHA256 → `compile()` 문법 → 버전이며, 하나라도 어긋나면 설치된 파일을 그대로 둡니다. 받은 바이트를 그대로 써서 교체합니다. 같은 거울의 sha256 은 무결성만 보장하므로 진본성은 서명이 맡습니다.
 
+0.8.2 에서 더한 것.
+
+- 리눅스 화면공유 앱(0.10.0~, `docs/native-linux.md`). `doctor`·`fleet status` 가 `/usr/share/linkmycom/native-release.json` 의 판과 업데이트 타이머(`linkmycom-native-update.timer`)를 읽고, `fleet update native` 가 리눅스 PC 에서 `systemctl start --no-block linkmycom-native-update.service` 로 업데이트를 시작한다(sudo 없이, 설치기가 둔 polkit 규칙). 리눅스 묶음(`linux-*.tar.gz`)이 실린 판만 리눅스의 최신으로 본다.
+
 0.8.1 에서 고친 것.
 
 - `fleet update native` 가 Mac 에서 업데이터를 SSH 세션 안에 띄워 세션과 함께 꺼지던 문제. launchd 작업(`com.linkmycom.native-update`)이 있으면 그것을 시작한다.

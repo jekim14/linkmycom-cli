@@ -93,7 +93,7 @@ from pathlib import Path
 
 # difflib·tempfile·threading·urllib.request·concurrent.futures 는 쓰는 함수 안에서 늦게 임포트한다(시작 시간 절약).
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 # linkmycom(옛 tssh)은 LinkMyCom 저장소(jekim14/linkmycom, 비공개)의 tools/linkmycom 에서 개발하고, 공개 거울 저장소
 # jekim14/linkmycom-cli(옛 jekim14/tssh)의 같은 경로로 배포한다. 거울은 옛 설치본을 위해 tools/tssh/ 에도 같은 파일을 둔다. 업데이트·공개키 목록·설치 스크립트는 인증 없이 받을 수 있는 거울에서 가져온다.
@@ -2424,10 +2424,28 @@ elif MAC:
             nv = plistlib.load(f).get("CFBundleShortVersionString") or ""
     except Exception:
         nv = ""
+elif sys.platform.startswith("linux"):
+    # 0.8.2: Linux native app (Install-NativeHost-Linux.sh, /usr/share/linkmycom).
+    try:
+        nv = json.loads(read("/usr/share/linkmycom/native-release.json") or "{}").get("version") or ""
+    except ValueError:
+        nv = ""
 out("native", "INFO", nv or "not installed")
 
 # auto_update: daily updater jobs (native/tower) and the last result they wrote. Also in --versions mode (fleet status).
 TASK_OK = {}
+if not WIN and not MAC and nv:
+    # Linux: root systemd timer linkmycom-native-update.timer and /var/lib/linkmycom/update-state.json.
+    lin_on = shutil.which("systemctl") and run(["systemctl", "is-enabled", "linkmycom-native-update.timer"], 15)[0] == 0
+    try:
+        ust = json.loads(read("/var/lib/linkmycom/update-state.json") or "{}")
+    except ValueError:
+        ust = {"lastResult": "state file unreadable"}
+    ust = ust if isinstance(ust, dict) else {}
+    last = ("%s %s" % (ust.get("lastResult") or "?", str(ust.get("checked") or "")[:16].replace("T", " "))).strip() if ust else ""
+    parts = (["tasks linkmycom-native-update.timer"] if lin_on else ["missing linkmycom-native-update.timer"])
+    parts.append(("last " + last) if last else "no run recorded")
+    out("auto_update", "OK" if lin_on and not re.search(r"(?i)fail|error", last) else "WARN", "; ".join(parts))
 if WIN or MAC:
     have, miss = [], []
     if WIN:
@@ -5709,6 +5727,10 @@ NATIVE_UPDATE_TASK = "LinkMyCom-NativeUpdate"
 TOWER_UPDATE_TASK = "LinkMyCom-TowerUpdate"
 TOWER_UPDATE_ONCE_TASK = "LinkMyCom-TowerUpdate-Once"  # 0.7.0: 업데이트 작업이 없는 PC 에서 fleet update tower 가 잠깐 만드는 일회용 작업
 MAC_NATIVE_UPDATER = "~/Library/Application Support/LinkMyCom/Update-Native-Mac.sh"
+# 0.8.2: 리눅스 화면공유 앱(Install-NativeHost-Linux.sh). 업데이트는 root 의 systemd 단위이고, 설치기가 sudo 그룹에 시작만 허용한다(polkit).
+LINUX_NATIVE_RELEASE = "/usr/share/linkmycom/native-release.json"
+LINUX_NATIVE_UPDATE_UNIT = "linkmycom-native-update.service"
+LINUX_NATIVE_STATE = "/var/lib/linkmycom/update-state.json"
 VERSION_RE = re.compile(r"^\d+(?:\.\d+)+$")
 
 
@@ -5741,18 +5763,34 @@ def latest_components(rels: list) -> dict[str, str]:
                 best = m.group(1)
     if best:
         out["native_macos"] = best
+    # 0.8.2: 리눅스도 리눅스 묶음(linux-*.tar.gz)이 실린 판만 최신으로 본다(0.10.0 부터 게시).
+    best = ""
+    for r in rels:
+        if not isinstance(r, dict) or r.get("draft") or r.get("prerelease"):
+            continue
+        m = pat.match(str(r.get("tag_name") or ""))
+        assets = r.get("assets") if isinstance(r.get("assets"), list) else []
+        if m and any("-linux-" in str((a or {}).get("name") or "") and str((a or {}).get("name") or "").endswith(".tar.gz")
+                     for a in assets if isinstance(a, dict)):
+            if not best or parse_version(m.group(1)) > parse_version(best):
+                best = m.group(1)
+    if best:
+        out["native_linux"] = best
     return out
 
 
 def latest_for(latest: dict[str, str], comp: str, os_name: str = "") -> str:
-    """그 OS 가 실제로 받을 수 있는 최신 판. Mac 의 화면공유 앱은 Mac 패키지가 있는 판(native_macos)만 본다(없으면 빈 문자열)."""
+    """그 OS 가 실제로 받을 수 있는 최신 판. Mac·리눅스의 화면공유 앱은 그 OS 패키지가 있는 판(native_macos·native_linux)만 본다
+    (없으면 빈 문자열)."""
     if comp == "native" and str(os_name or "").lower() in ("macos", "darwin", "mac"):
         return latest.get("native_macos", "")
+    if comp == "native" and str(os_name or "").lower() == "linux":
+        return latest.get("native_linux", "")
     return latest.get(comp, "")
 
 
 def local_os_name() -> str:
-    return "macos" if platform.system() == "Darwin" else ""
+    return {"Darwin": "macos", "Linux": "linux"}.get(platform.system(), "")
 
 
 def fetch_latest_components(cfg: dict, timeout: float = 10.0) -> dict[str, str]:
@@ -5800,6 +5838,11 @@ def local_component_versions() -> dict[str, str]:
             with open("/Applications/LinkMyCom.app/Contents/Info.plist", "rb") as f:
                 out["native"] = str(plistlib.load(f).get("CFBundleShortVersionString") or "")
         except Exception:  # noqa: BLE001
+            pass
+    elif platform.system() == "Linux":
+        try:
+            out["native"] = str(json.loads(read_text_quiet(LINUX_NATIVE_RELEASE) or "{}").get("version") or "")
+        except (ValueError, AttributeError):
             pass
     return out
 
@@ -6191,6 +6234,12 @@ def component_update_command(what: str, os_name: str) -> str:
             ]
         lines.append("'LMCUPD|missing|' + $t")
         return "powershell -NoProfile -NonInteractive -EncodedCommand " + encode_ps("\n".join(lines) + "\n")
+    if str(os_name).lower() == "linux":
+        # 0.8.2: root 의 systemd 단위를 시작만 한다(--no-block). 설치기가 sudo 그룹 사용자에게 이 단위의 start 만 polkit 으로 허용한다.
+        u = LINUX_NATIVE_UPDATE_UNIT
+        return (f'if [ ! -f /etc/systemd/system/{u} ]; then echo "LMCUPD|missing|{u}"; '
+                f'elif o="$(systemctl start --no-block {u} 2>&1 </dev/null)"; then echo "LMCUPD|started|systemd {u}"; '
+                f'else echo "LMCUPD|denied-linux|$(printf %s "$o" | tr "\\n" " ")"; fi')
     # 0.8.0: launchd 작업(com.linkmycom.native-update)이 있으면 kickstart 로 시작한다. SSH 세션에서 nohup 으로 떼어 놓은
     # 업데이터는 세션이 끝날 때 함께 꺼져 기록도 남기지 못했다(macmini, 2026-12-03 실측: nohup 0건, kickstart 는 바로 'ok').
     return ('f="$HOME/Library/Application Support/LinkMyCom/Update-Native-Mac.sh"; '
@@ -6211,6 +6260,9 @@ def component_update_result(what: str, rc: int, out: str, err: str) -> tuple[boo
     if status == "nosession":
         return False, (f"그 PC 에 로그온한 사용자({detail or '?'})가 없어 시작하지 못했습니다. 타워 업데이터는 로그온한 대화형 세션에서 "
                        "돌아야 합니다(SSH 세션 안에서 돌리면 멈춤). 그 PC 에 로그인한 뒤 다시 실행하세요.")
+    if status == "denied-linux":
+        return False, (f"업데이트 단위 시작이 거부됐습니다({detail.strip()[:120]}). 그 PC 의 sudo 그룹 사용자로 접속했는지 보고, "
+                       "아니면 그 PC 에서 'sudo bash /usr/local/lib/linkmycom/Update-Native-Linux.sh' 를 실행하세요.")
     if status == "denied":
         return False, NATIVE_TASK_REFUSED if what == "native" else f"예약 작업 시작이 거부됐습니다: {detail}"
     if status == "missing":
@@ -6258,6 +6310,8 @@ def update_state_read_command(what: str, os_name: str) -> str:
                  "'LMCSTATE|' + (([ordered]@{ lastResult = [string]$o.lastResult; checked = [string]$o.checked; "
                  "available = [string]$o.available }) | ConvertTo-Json -Compress) } catch { 'LMCSTATE|{bad' }"]
         return "powershell -NoProfile -NonInteractive -EncodedCommand " + encode_ps("\n".join(lines) + "\n")
+    if str(os_name).lower() == "linux":
+        return f'printf "LMCSTATE|"; cat {LINUX_NATIVE_STATE} 2>/dev/null | tr "\\n" " "; echo'
     return ('printf "LMCSTATE|"; cat "$HOME/Library/Application Support/LinkMyCom/update-state.json" 2>/dev/null | tr "\\n" " "; echo')
 
 
@@ -6340,7 +6394,7 @@ def cmd_fleet_component(cfg: dict, what: str, rest: list[str]) -> int:
             continue
         if only is not None and r["name"] not in only:
             continue
-        if r["os"] not in (("windows",) if what == "tower" else ("windows", "macOS")):
+        if r["os"] not in (("windows",) if what == "tower" else ("windows", "macOS", "linux")):
             continue
         cur = row_versions(r["rows"]).get(what)
         if not cur:
@@ -6368,6 +6422,7 @@ def cmd_fleet_component(cfg: dict, what: str, rest: list[str]) -> int:
         return 0
     for r, cur in plan:
         how = (f"예약 작업 {NATIVE_UPDATE_TASK if what == 'native' else TOWER_UPDATE_TASK} 시작" if r["os"] == "windows"
+               else f"systemd {LINUX_NATIVE_UPDATE_UNIT} 시작" if r["os"] == "linux"
                else "Update-Native-Mac.sh --auto 시작")
         print(f"{r['name']}: {label} {cur} → {latest_for(latest, what, r['os']) or '확인 필요'} · {how}")
     if not apply:

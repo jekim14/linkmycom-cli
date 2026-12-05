@@ -113,7 +113,7 @@ class ClipTextFromStdinTests(unittest.TestCase):
 
 class VersionAndHelpTests(unittest.TestCase):
     def test_version_commands_help_and_completion(self):
-        self.assertEqual(linkmycom.__version__, "0.8.1")
+        self.assertEqual(linkmycom.__version__, "0.8.2")
         for sub in ("go", "ssh", "mac"):
             self.assertIn(sub, linkmycom.SUBCOMMANDS)
             self.assertIn(sub, linkmycom.COMMAND_HELP)

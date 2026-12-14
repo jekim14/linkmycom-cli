@@ -113,7 +113,7 @@ class ClipTextFromStdinTests(unittest.TestCase):
 
 class VersionAndHelpTests(unittest.TestCase):
     def test_version_commands_help_and_completion(self):
-        self.assertEqual(linkmycom.__version__, "0.8.2")
+        self.assertEqual(linkmycom.__version__, "0.9.0")
         for sub in ("go", "ssh", "mac"):
             self.assertIn(sub, linkmycom.SUBCOMMANDS)
             self.assertIn(sub, linkmycom.COMMAND_HELP)
@@ -244,6 +244,7 @@ class SendTests(unittest.TestCase):
                 mock.patch.object(linkmycom, "ssh_config_blocks", return_value=[]), \
                 mock.patch.object(linkmycom, "tailscale_exe", return_value="tailscale"), \
                 mock.patch.object(linkmycom, "record_history"), \
+                mock.patch.object(linkmycom, "_save_state_quietly"), \
                 mock.patch.object(linkmycom.subprocess, "run", side_effect=runner), \
                 redirect_stdout(out), redirect_stderr(io.StringIO()):
             rc = linkmycom.cmd_send({}, args)

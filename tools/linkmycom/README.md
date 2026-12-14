@@ -46,6 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/jekim14/linkmycom-cli/HEAD/tools/li
 | `linkmycom hostkey reset <이름> [--yes] [-n]` | `Host key verification failed` 때 known_hosts 의 그 PC 항목(IP·DNS·이름)을 지우고 `ssh-keyscan`으로 받은 키의 지문을 보인 뒤 확인을 받아 다시 등록. exec·doctor·fleet 의 BatchMode 접속은 `StrictHostKeyChecking=accept-new`(처음 보는 키만 받음). |
 | `linkmycom sessions close [-n]` | 화면공유 세션 창(`--connect`·`--file-transfer`·`--terminal`로 뜬 linkmycom 프로세스)만 닫는다. 홈 창·트레이·서비스는 그대로. |
 | `linkmycom send a.pdf b.zip --to jekim-1,officehermes` | Taildrop 으로 보낸다. 대상마다 `tailscale file cp <파일들> <주소>:` 한 번, 대상은 최대 3곳 병렬, 실패는 대상별로 표시. |
+| `linkmycom mute [on\|off\|toggle\|status]` | 0.9.0: 이 PC 앱의 모든 원격 소리를 한 번에 끄기·켜기, `status` 는 앱이 쓴 상태 파일만 읽는다. |
 | `linkmycom inbox [폴더] [--wait]` | Taildrop 으로 받은 파일을 폴더(기본 `~/Downloads`)로 옮긴다(같은 이름은 번호를 붙임). macOS 는 앱이 Downloads 에 바로 두므로 안내만. |
 | `linkmycom exec <이름\|a,b\|all> [--os windows\|macos\|linux] [--ps] -- <명령...>` | BatchMode SSH 로 여러 PC 에 병렬 실행, 줄마다 `[이름] ` 접두어. `all`은 온라인이고 모바일이 아니며 SSH 포트가 열린 PC. `--os`는 그 OS 만, `--ps`는 Windows 대상 명령을 PowerShell `-EncodedCommand`로 감쌉니다. 하나라도 실패하면 종료 코드 1. |
 | `linkmycom fleet status` / `fleet update [cli] [-n]` / `fleet rollback <이름\|all> cli [-n]` | 이 PC 와 온라인 PC 의 CLI·타워·화면공유 앱 버전과 '자동 업데이트'(예약 작업 존재·마지막 결과) 표(파이썬 없는 Windows 는 PowerShell 점검 결과로 채움). 0.6.0 부터 판마다 거울의 `v*`·`tower-v*`·`native-v*` 최신과 비교해 `0.5.0 최신` 또는 `0.4.4 → 0.5.0`으로 보이고, `--json`은 행 목록 그대로 행마다 `latest`·`outdated`를 더합니다 / 이 PC 가 거울의 최신 릴리스를 받아 서명을 확인한 뒤, 이 PC 의 CLI 보다 낡은 원격 설치본(PATH 의 lmc·tower·linkmycom·tssh·~/.local/bin)에만 SSH 로 밀어 넣어 교체하고 바꾸기 전 판은 옆에 `.prev`로 남김(`-n`: 할 일만 출력) / `rollback`은 그 `.prev`로 되돌림. 원격이 스스로 받게 하지 않는 이유는 SSH 세션 안의 Windows `ssh-keygen` 이 파이프 입력에서 멈추기 때문(0.7.0 은 서명 확인 때 Windows SSH 세션 환경의 `*_POSIX_FD_STATE` 변수도 가려 `ssh-keygen` 이 표준 입력 대신 SSH 채널을 읽다 0xC0000005 로 죽는 일을 막습니다). 상태 칸에는 디스크 여유 2 GB 미만이나 30분 넘게 도는 업데이터도 경고합니다. |
@@ -98,6 +99,13 @@ GitHub 계정만으로는 신뢰가 부족하므로 0.4.4 부터 목록에 서�
 | `linkmycom.py.sha256` | `<16진 SHA256>  linkmycom.py` 한 줄. 있으면 대조합니다. |
 
 확인 순서는 서명 → SHA256 → `compile()` 문법 → 버전이며, 하나라도 어긋나면 설치된 파일을 그대로 둡니다. 받은 바이트를 그대로 써서 교체합니다. 같은 거울의 sha256 은 무결성만 보장하므로 진본성은 서명이 맡습니다.
+
+0.9.0 에서 더한 것.
+
+- `lmc mute [on|off|toggle|status]`: 이 PC 의 LinkMyCom 앱(0.11.0~)에서 연 모든 원격 세션의 소리를 한 번에 끄거나(`off`) 켠다(`on`). 인자가 없으면 `toggle`. 앱을 `--lmc-action mute <값>` 으로 분리 실행해 떠 있는 앱 창에 넘기며 창을 앞으로 올리지 않는다. `status` 는 앱이 `lmc-state.json`(`lmc-recent.json` 옆: Windows `%APPDATA%\LinkMyCom`, 그 밖은 `~/Library/Application Support/LinkMyCom`)에 쓴 값(원격 소리·앞 세션만·보내는 중·대기)을 읽기만 한다. `lmc screen <이름> --mute|--unmute` 는 연결 전에 같은 설정을 보내고, `lmc status`(`--json` 의 `sound`)에도 한 줄이 붙는다. `lmc go <이름> 6|7` 은 소리 끄기·켜기.
+- `lmc send`: `--to last`(또는 `--to` 를 뺌)는 마지막으로 보낸 대상(`state.json` 의 `last_send_targets`, `clip` 의 마지막 대상과 따로 기억). 터미널에서는 대상마다 `[이름] 2/5 a.txt  12.3 / 40.1 MiB  31%  경과 8초  남은 약 20초` 한 줄로 진행을 보인다(파일을 하나씩 보냄. 파이프·`--json` 이면 예전처럼 한 번에). `--json` 은 대상별 결과를 JSON 한 줄씩(사람이 읽는 줄은 표준 오류). `--exclude node_modules,.git,*.tmp` 는 폴더 zip 에서 뺄 이름·패턴(대소문자 무시), zip 크기를 알리고 1 GiB 를 넘으면 경고한다.
+- `lmc inbox --list [폴더] [--json]`(받은 폴더의 최근 파일 20개), `lmc inbox --open last [폴더]`(가장 최근 파일 열기. 실행 파일·스크립트·설치 파일은 열지 않고 폴더에서 선택만 한다). 둘 다 파일을 옮기지 않는다.
+- 리눅스 앱 경로(`/usr/bin/linkmycom`)를 찾아 `lmc screen` 이 리눅스에서도 앱을 연다.
 
 0.8.2 에서 더한 것.
 

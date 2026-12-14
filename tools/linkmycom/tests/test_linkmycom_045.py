@@ -357,6 +357,7 @@ class SendInboxTests(unittest.TestCase):
             with mock.patch.object(linkmycom, "pick_cached", side_effect=lambda cfg, b, n: (peers[n], PEERS)), \
                     mock.patch.object(linkmycom, "ssh_config_blocks", return_value=[]), \
                     mock.patch.object(linkmycom, "tailscale_exe", return_value="tailscale"), \
+                    mock.patch.object(linkmycom, "_save_state_quietly"), \
                     mock.patch.object(linkmycom.subprocess, "run", side_effect=fake_run), redirect_stdout(out):
                 rc = linkmycom.cmd_send({}, [str(f1), str(f2), "--to", "pfl,mac,pfl"])
         self.assertEqual(rc, 1)

@@ -39,12 +39,15 @@
                                  원격의 화면공유·타워 업데이터 시작(--wait: 결과까지 기다림) / .prev 로 되돌리기
   linkmycom fleet fix [이름|a,b|all] [-n]   원격 PC 에서 관리자 권한 없는 복구(doctor --fix --no-admin)를 돌려 PC 별 결과 표
   linkmycom exec ... [--os windows|macos|linux] [--ps]   OS 로 거르기, Windows 대상 PowerShell 감싸기
-  linkmycom go <이름> [1-5]            화면·SSH·파일 보내기·클립보드 보내기·파일 전송 창 중 숫자 하나로 실행
+  linkmycom go <이름> [1-7]            화면·SSH·파일 보내기·클립보드 보내기·파일 전송 창·소리 끄기·소리 켜기 중 숫자 하나로 실행
   linkmycom ssh <이름> [--tab] [ssh 인자...]   SSH 접속(--tab: Windows Terminal 새 탭, 없으면 지금 창)
   linkmycom mac settings <이름> <screen|accessibility|input> [--watch] | mac vnc <이름> | mac restart-server <이름>
                                  Mac 권한 설정 창을 원격으로 열기 / macOS 화면 공유(5900)로 들어가기 / 앱 서버 다시 띄우기
-  linkmycom send <파일·폴더...> --to <이름,...> [--no-zip] [--force]   Taildrop 으로 보내기(폴더는 zip, 꺼진 PC 는 건너뜀)
+  linkmycom send <파일·폴더...> [--to <이름,...|last>] [--no-zip] [--force] [--exclude 패턴,...] [--json]
+                                 Taildrop 으로 보내기(폴더는 zip, 꺼진 PC 는 건너뜀, --to 를 빼면 마지막 대상, 터미널이면 진행·남은 시간)
   linkmycom inbox [폴더] [--wait]     Taildrop 으로 받은 파일을 폴더(기본 Downloads)로 옮기기
+  linkmycom inbox --list [--json] | --open last   받은 폴더의 최근 파일 보기 / 가장 최근 파일 열기
+  linkmycom mute [on|off|toggle|status]   이 PC 앱의 모든 원격 소리를 한 번에 끄기(off)·켜기(on), status 는 상태만 읽기
   linkmycom clip [<이름,...>|all] [--text "..."] [--file <경로>...] [--image <파일.png>]
                                  클립보드(또는 텍스트·파일·이미지)를 그 PC 들의 LinkMyCom 앱(트레이, 21120)으로 보내기.
                                  이름을 빼면 마지막 대상, all 은 켜진 PC 전부
@@ -66,9 +69,9 @@
   linkmycom keys [show|refresh [--force] [--quiet]]   내 공개키 보기 / 서명된 공개키 목록을 받아 authorized_keys 갱신
   linkmycom keys collect | publish [--collect]   (관리 PC) 각 컴퓨터의 공개키를 모아(collect) 서명해 거울 저장소에 게시
 
-  linkmycom screen <이름> [--gather] [--files|--terminal|--forward [로컬:원격]]
+  linkmycom screen <이름> [--gather] [--mute|--unmute] [--files|--terminal|--forward [로컬:원격]]
                                  LinkMyCom 화면공유 앱으로 그 PC 화면 보기(또는 파일 전송·터미널·포트 전달) 창을 연다
-                                 (--gather: 그 PC 의 창을 주 모니터로 모으기를 함께 보냄)
+                                 (--gather: 그 PC 의 창을 주 모니터로 모으기를 함께 보냄, --mute/--unmute: 연결 전에 원격 소리 전체 끄기/켜기)
                                  linkmycom set <이름> screen=<다른 이름> 으로 화면용 접속 대상을 따로 지정
   linkmycom display <이름|self> [list|gather|single|extend] [--minutes N]
                                  여러 모니터 PC 정리: 모니터 목록, 모든 창을 주 모니터로 모으기,
@@ -93,7 +96,7 @@ from pathlib import Path
 
 # difflib·tempfile·threading·urllib.request·concurrent.futures 는 쓰는 함수 안에서 늦게 임포트한다(시작 시간 절약).
 
-__version__ = "0.8.2"
+__version__ = "0.9.0"
 
 # linkmycom(옛 tssh)은 LinkMyCom 저장소(jekim14/linkmycom, 비공개)의 tools/linkmycom 에서 개발하고, 공개 거울 저장소
 # jekim14/linkmycom-cli(옛 jekim14/tssh)의 같은 경로로 배포한다. 거울은 옛 설치본을 위해 tools/tssh/ 에도 같은 파일을 둔다. 업데이트·공개키 목록·설치 스크립트는 인증 없이 받을 수 있는 거울에서 가져온다.
@@ -125,7 +128,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
 SUBCOMMANDS = {"list", "ls", "set", "unset", "resolve", "export", "config", "update", "version", "help", "last",
                "setup", "keys", "display", "screen", "password", "doctor", "completion",
                "send", "inbox", "exec", "fleet", "forward", "clip", "maintain", "history", "hostkey", "sessions",
-               "open", "cp", "wake", "profiles", "audit", "status", "hide", "unhide", "forget", "go", "ssh", "mac"}
+               "open", "cp", "wake", "profiles", "audit", "status", "hide", "unhide", "forget", "go", "ssh", "mac", "mute"}
 HOSTS_CACHE_PATH = CONFIG_DIR / "hosts.txt"
 SSH_DIR = Path.home() / ".ssh"
 LOCAL_KEY = SSH_DIR / "id_ed25519"
@@ -2001,6 +2004,8 @@ def screen_app_exe() -> str | None:
                            os.path.join(pf, "DeskTools", "desktools.exe"),
                            portable_exe(local, "DeskToolsNative", "desktools.exe"),
                            os.path.join(pf, "RustDesk", "rustdesk.exe"),
+                           # 0.9.0: 리눅스 앱(Install-NativeHost-Linux.sh 가 /usr/bin/linkmycom 을 둔다)
+                           "/usr/bin/linkmycom", "/usr/share/linkmycom/linkmycom",
                            "/Applications/LinkMyCom.app/Contents/MacOS/LinkMyCom",
                            "/Applications/RustDesk.app/Contents/MacOS/RustDesk")
 
@@ -2046,6 +2051,90 @@ def cmd_display(peers: list[dict], cfg: dict, blocks: list[dict], args: list[str
     return subprocess.call(cmd)
 
 
+# ---------------------------------------------------------------- mute (0.9.0): 원격 소리 전체 끄기.
+MUTE_USAGE = "사용법: linkmycom mute [on|off|toggle|status] [--json]"
+
+
+def app_state_path() -> Path:
+    """앱이 쓰는 lmc-state.json. lmc-recent.json 옆(앱·트레이와 같은 규칙: Windows %APPDATA%\\LinkMyCom, 그 밖은 ~/Library/Application Support/LinkMyCom)."""
+    return _app_state_path(os.name == "nt", os.environ.get("APPDATA", ""), Path.home())
+
+
+def _app_state_path(windows: bool, appdata: str, home: Path) -> Path:
+    if windows:
+        return Path(appdata or home / "AppData" / "Roaming") / "LinkMyCom" / "lmc-state.json"
+    return home / "Library" / "Application Support" / "LinkMyCom" / "lmc-state.json"
+
+
+def read_app_state() -> dict:
+    """lmc-state.json 을 검사해 {remote_audio, front_only, sending, queued} 로. 없거나 깨졌거나 앱이 쓴 값이 아니면 빈 dict(읽기만 함)."""
+    try:
+        with open(app_state_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("remote_audio") not in ("on", "off"):
+        return {}
+
+    def count(v) -> int:
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+    return {"remote_audio": raw["remote_audio"], "front_only": raw.get("front_only") is True,
+            "sending": count(raw.get("sending")), "queued": count(raw.get("queued"))}
+
+
+def launch_app_action(exe: str, action: str, value: str) -> None:
+    """앱을 `--lmc-action <action> <value>` 로 분리 실행한다(떠 있는 앱 창으로 넘어감. 기다리지 않음)."""
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen([exe, "--lmc-action", action, value], **kwargs)
+
+
+def set_remote_audio(state: str, quiet: bool = False) -> int:
+    """on|off|toggle 을 앱에 넘긴다. 앱을 못 찾으면 1."""
+    exe = screen_app_exe()
+    if not exe:
+        print(c("오류: ", "31") + "LinkMyCom 앱 실행 파일을 찾지 못했습니다. LinkMyCom 설치기를 먼저 실행하세요.", file=sys.stderr)
+        return 1
+    try:
+        launch_app_action(exe, "mute", state)
+    except OSError as e:
+        print(c("오류: ", "31") + f"앱을 실행하지 못했습니다: {e}", file=sys.stderr)
+        return 1
+    if not quiet:
+        label = {"on": "원격 소리 켜기", "off": "원격 소리 끄기", "toggle": "원격 소리 켜기/끄기 바꾸기"}[state]
+        print(c(f"→ {label}", "36") + f"  {exe}")
+    return 0
+
+
+def cmd_mute(args: list[str]) -> int:
+    """linkmycom mute [on|off|toggle|status]: 이 PC 앱의 모든 원격 소리를 한 번에 끄거나 켠다. status 는 상태 파일만 읽는다."""
+    as_json = "--json" in args
+    rest = [a for a in args if a != "--json"]
+    if len(rest) > 1 or (rest and rest[0] not in ("on", "off", "toggle", "status")):
+        die(MUTE_USAGE)
+    action = rest[0] if rest else "toggle"
+    if action == "status":
+        st = read_app_state()
+        if as_json:
+            print(json.dumps(st, ensure_ascii=False))
+        elif not st:
+            print("상태를 읽지 못했습니다. LinkMyCom 앱(0.11.0 이상)이 한 번도 안 떴거나 옛 판입니다.")
+        else:
+            print(c("원격 소리 ", "1") + ("꺼짐" if st["remote_audio"] == "off" else "켜짐") +
+                  f" · {'앞 세션만' if st['front_only'] else '모든 세션'} · 보내는 중 {st['sending']} · 대기 {st['queued']}")
+        return 0 if st else 1
+    rc = set_remote_audio(action, quiet=as_json)
+    if rc == 0:
+        record_history("mute", [], detail=action)
+        if as_json:
+            print(json.dumps({"requested": action}, ensure_ascii=False))
+    return rc
+
+
 # lmc screen 의 세션 종류 → 화면공유 앱 명령줄 스위치(딥링크 linkmycom://connect|file-transfer|terminal|port-forward 와 같은 동작).
 SCREEN_MODES = {"--files": "--file-transfer", "--terminal": "--terminal", "--forward": "--port-forward"}
 SCREEN_USAGE = "사용법: linkmycom screen <이름> [--gather] [--files | --terminal | --forward [로컬:원격]]"
@@ -2074,6 +2163,11 @@ def parse_screen_args(args: list[str]) -> tuple[list[str], bool, str, str | None
 
 
 def cmd_screen(peers: list[dict], cfg: dict, blocks: list[dict], args: list[str]) -> int:
+    # 0.9.0: --mute/--unmute 는 연결 전에 앱 전체의 원격 소리를 끄거나 켠다(장비 설정은 바뀌지 않음).
+    audio = "off" if "--mute" in args else "on" if "--unmute" in args else None
+    if "--mute" in args and "--unmute" in args:
+        die("--mute 와 --unmute 는 함께 쓸 수 없습니다.")
+    args = [a for a in args if a not in ("--mute", "--unmute")]
     args, gather, switch, spec = parse_screen_args(args)
     if not args:
         die(SCREEN_USAGE)
@@ -2102,8 +2196,13 @@ def cmd_screen(peers: list[dict], cfg: dict, blocks: list[dict], args: list[str]
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if os.name == "nt":
         kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    if audio:
+        try:
+            launch_app_action(exe, "mute", audio)
+        except OSError as e:
+            warn(f"원격 소리 설정을 보내지 못했습니다: {e}")
     subprocess.Popen([exe, switch, peer["ip"]], **kwargs)
-    record_history("screen", [peer["name"]], detail=switch)
+    record_history("screen", [peer["name"]], detail=switch + (" mute" if audio == "off" else " unmute" if audio else ""))
     if gather_name:
         # 0.8.0: 모으기(최대 60초)는 분리된 프로세스로 돌리고 기다리지 않는다(이전엔 스레드를 끝까지 join 해 터미널이 묶였다).
         if os.name != "nt":
@@ -3991,12 +4090,98 @@ def parse_send_args(args: list[str]) -> tuple[list[str], list[str]]:
     return files, targets
 
 
+SEND_USAGE = ("사용법: linkmycom send <파일·폴더...> [--to <이름,이름,...|last>] [--no-zip] [--force] "
+              "[--exclude 패턴,...] [--json]")
+SEND_ZIP_WARN_BYTES = 1 << 30  # 0.9.0: zip 이 이 크기를 넘으면 보내기 전에 알린다
+
+
+def format_eta(seconds: float) -> str:
+    """남은 시간을 '45초' / '3분 12초' / '1시간 5분' 으로."""
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s}초"
+    if s < 3600:
+        return f"{s // 60}분 {s % 60}초"
+    return f"{s // 3600}시간 {(s % 3600) // 60}분"
+
+
+def progress_text(name: str, index: int, count: int, file_name: str, done: int, total: int, elapsed: float) -> str:
+    """대상 하나의 진행 한 줄: '[pfl] 2/5 a.txt  12.3 / 40.1 MiB  31%  경과 8초  남은 약 20초'(남은 시간은 보낸 양이 있어야)."""
+    pct = int(done * 100 / total) if total else 100
+    text = (f"[{name}] {index}/{count} {file_name}  {done / 1048576:.1f} / {total / 1048576:.1f} MiB  {pct}%  "
+            f"경과 {format_eta(elapsed)}")
+    if done > 0 and done < total and elapsed > 0.5:
+        text += f"  남은 약 {format_eta(elapsed * (total - done) / done)}"
+    return text
+
+
+def take_send_flags(args: list[str]) -> tuple[list[str], dict]:
+    """0.9.0: send 의 새 옵션(--exclude 패턴,... / --json)을 빼고 나머지 인자를 돌려준다."""
+    rest, excludes, as_json = [], [], False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--exclude":
+            if i + 1 >= len(args):
+                die("--exclude 뒤에 패턴이 없습니다. " + SEND_USAGE)
+            excludes += [x.strip() for x in args[i + 1].split(",") if x.strip()]
+            i += 2
+            continue
+        if a.startswith("--exclude="):
+            excludes += [x.strip() for x in a[len("--exclude="):].split(",") if x.strip()]
+        elif a == "--json":
+            as_json = True
+        else:
+            rest.append(a)
+        i += 1
+    return rest, {"exclude": excludes, "json": as_json}
+
+
+def resolve_last_send_targets(args: list[str]) -> list[str]:
+    """0.9.0: '--to last' 또는 --to 가 없으면 마지막으로 보낸 대상(state.last_send_targets)을 --to 로 채운다."""
+    has_to = any(a == "--to" or a.startswith("--to=") for a in args)
+    last_marker = any(a == "--to" and i + 1 < len(args) and args[i + 1] == "last" for i, a in enumerate(args)) \
+        or "--to=last" in args
+    if has_to and not last_marker:
+        return args
+    files_given = [a for i, a in enumerate(args) if not a.startswith("--to") and not (i and args[i - 1] == "--to")
+                  ]
+    if not files_given:
+        return args  # 파일이 없으면 parse_send_args 가 사용법을 낸다
+    names = [n for n in (load_json(STATE_PATH).get("last_send_targets") or []) if isinstance(n, str)]
+    if not names:
+        die(SEND_USAGE + "\n마지막으로 보낸 대상이 아직 없습니다. --to <이름> 을 주세요.")
+    out: list[str] = []
+    skip = False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a == "--to":
+            skip = True
+            continue
+        if a.startswith("--to="):
+            continue
+        out.append(a)
+    print(c(f"마지막 대상: {', '.join(names)}", "90"), file=sys.stderr)
+    return out + ["--to", ",".join(names)]
+
+
 def cmd_send(cfg: dict, args: list[str]) -> int:
     """Taildrop 으로 파일을 보낸다. 대상마다 'tailscale file cp <파일들> <주소>:' 한 번, 대상은 최대 3곳 병렬.
-    0.8.0: 폴더는 zip 으로 묶어 보내고(--no-zip 이면 거부), 꺼진 PC 는 건너뛴다(--force 면 보냄)."""
+    0.8.0: 폴더는 zip 으로 묶어 보내고(--no-zip 이면 거부), 꺼진 PC 는 건너뛴다(--force 면 보냄).
+    0.9.0: --to last(또는 --to 생략)는 마지막 대상, --exclude 는 폴더 zip 제외, 터미널이면 진행·남은 시간(파일을 하나씩),
+    --json 은 대상별 결과를 JSON 한 줄씩(사람이 읽는 줄은 표준 오류로)."""
     no_zip, force = "--no-zip" in args, "--force" in args
     args = [a for a in args if a not in ("--no-zip", "--force")]
+    args, flags = take_send_flags(args)
+    as_json, excludes = flags["json"], flags["exclude"]
+    args = resolve_last_send_targets(args)
     files, names = parse_send_args(args)
+
+    def say(text: str) -> None:  # --json 이면 사람이 읽는 줄은 표준 오류로
+        print(text, file=sys.stderr if as_json else sys.stdout)
+
     missing = [f for f in files if not os.path.exists(f)]
     if missing:
         die(f"보낼 파일이 없습니다: {', '.join(missing)}")
@@ -4012,7 +4197,9 @@ def cmd_send(cfg: dict, args: list[str]) -> int:
     # 0.8.0: 꺼진 PC 는 기본으로 건너뛴다(--force 면 그래도 보냄). 건너뛴 PC 는 실패가 아니다.
     skipped = [] if force else [p for p in peers if not p["online"]]
     for p in skipped:
-        print(c(f"[{p['name']}]", "36") + " " + c("건너뜀(꺼져 있음, 그래도 보내려면 --force)", "90"))
+        say(c(f"[{p['name']}]", "36") + " " + c("건너뜀(꺼져 있음, 그래도 보내려면 --force)", "90"))
+        if as_json:
+            print(json.dumps({"name": p["name"], "ok": None, "skipped": True, "message": "offline"}, ensure_ascii=False))
     peers = [p for p in peers if p not in skipped]
     if not peers:
         print("보낼 수 있는 PC 가 없습니다.", file=sys.stderr)
@@ -4026,34 +4213,82 @@ def cmd_send(cfg: dict, args: list[str]) -> int:
     tmpdir = tempfile.mkdtemp(prefix="lmc-send-") if folders else None
     try:
         if tmpdir:
-            files = [zip_folder(f, os.path.join(tmpdir, str(i))) if os.path.isdir(f) else f for i, f in enumerate(files)]
-            print(c(f"폴더 {len(folders)}개를 zip 으로 묶었습니다.", "90"))
+            zipped: list[str] = []
+            for i, f in enumerate(files):
+                if os.path.isdir(f):
+                    z = zip_folder(f, os.path.join(tmpdir, str(i)), excludes)
+                    size = os.path.getsize(z)
+                    say(c(f"폴더 {os.path.basename(os.path.abspath(f)) or f} → zip {size / 1048576:.1f} MiB", "90"))
+                    if size >= SEND_ZIP_WARN_BYTES:
+                        warn(f"zip 이 {size / 1048576:.0f} MiB 로 큽니다. 빼도 되는 폴더가 있으면 --exclude 로 줄이세요"
+                             "(예: --exclude node_modules,.git).")
+                    zipped.append(z)
+                else:
+                    zipped.append(f)
+            files = zipped
         total = sum(os.path.getsize(f) for f in files)
         record_history("send", [p["name"] for p in peers], detail=f"{len(files)} files {total} bytes")
-        print(c(f"→ 파일 {len(files)}개({total / 1048576:.1f} MiB) 를 {', '.join(p['name'] for p in peers)} 로 보냅니다", "36"))
+        say(c(f"→ 파일 {len(files)}개({total / 1048576:.1f} MiB) 를 {', '.join(p['name'] for p in peers)} 로 보냅니다", "36"))
+        live = sys.stdout.isatty() and not as_json  # 터미널일 때만 진행을 보인다(파이프·타워·시험은 지금처럼 한 번에)
 
-        def send(peer: dict) -> tuple[int, str]:
+        def run_cp(batch: list[str], peer: dict) -> tuple[int, str]:
             try:
-                r = subprocess.run([exe, "file", "cp", *files, f"{peer['ip']}:"], capture_output=True, text=True,
+                r = subprocess.run([exe, "file", "cp", *batch, f"{peer['ip']}:"], capture_output=True, text=True,
                                    encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
             except OSError as e:
                 return 255, str(e)
             return r.returncode, last_line(r.stderr or r.stdout)
 
+        def send(peer: dict) -> tuple[int, str]:
+            if not live:
+                return run_cp(files, peer)
+            start, done = time.monotonic(), 0
+            for i, f in enumerate(files, 1):  # 진행을 보이려고 파일을 하나씩 보낸다
+                sys.stdout.write("\r\033[K" + progress_text(peer["name"], i, len(files), os.path.basename(f), done, total,
+                                                            time.monotonic() - start))
+                sys.stdout.flush()
+                rc, msg = run_cp([f], peer)
+                if rc != 0:
+                    sys.stdout.write("\r\033[K")
+                    return rc, f"{os.path.basename(f)}: {msg}"
+                done += os.path.getsize(f)
+            sys.stdout.write("\r\033[K")
+            return 0, ""
+
         bad = 0
-        for peer, res in zip(peers, parallel_map(send, peers, SEND_WORKERS)):
+        ok_names: list[str] = []
+        # 진행 줄이 섞이지 않게 터미널에서는 대상을 차례로 보낸다.
+        results = [send(p) for p in peers] if live else parallel_map(send, peers, SEND_WORKERS)
+        for peer, res in zip(peers, results):
             rc, msg = res if isinstance(res, tuple) else (255, str(res))
             bad += rc != 0
-            print(c(f"[{peer['name']}]", "36") + " " + (c("보냄", "32") if rc == 0 else c(f"실패({rc}) {msg}", "31")))
+            if rc == 0:
+                ok_names.append(peer["name"])
+            if as_json:
+                print(json.dumps({"name": peer["name"], "ok": rc == 0, "files": len(files), "bytes": total,
+                                  "message": msg}, ensure_ascii=False))
+            else:
+                print(c(f"[{peer['name']}]", "36") + " " + (c("보냄", "32") if rc == 0 else c(f"실패({rc}) {msg}", "31")))
+        if ok_names:  # 마지막 대상 기억(send 를 --to 없이 부를 때 씀)
+            state = load_json(STATE_PATH)
+            state["last_send_targets"] = [p["name"] for p in peers]
+            _save_state_quietly(state)
     finally:
         if tmpdir:  # 임시 zip 은 보낸 뒤 지운다
             shutil.rmtree(tmpdir, ignore_errors=True)
     return 1 if bad else 0
 
 
-def zip_folder(folder: str, dest_dir: str) -> str:
-    """폴더를 <dest_dir>/<폴더이름>.zip 으로 묶어 그 경로를 돌려준다(폴더 이름이 압축 안의 맨 위 폴더가 된다)."""
+def zip_folder(folder: str, dest_dir: str, exclude: list[str] | None = None) -> str:
+    """폴더를 <dest_dir>/<폴더이름>.zip 으로 묶어 그 경로를 돌려준다(폴더 이름이 압축 안의 맨 위 폴더가 된다).
+    0.9.0: exclude 의 이름·패턴(fnmatch, 대소문자 무시)에 맞는 파일·폴더는 넣지 않는다."""
+    import fnmatch
     import zipfile
+
+    pats = [p.lower() for p in (exclude or [])]
+
+    def skipped(name: str) -> bool:
+        return any(fnmatch.fnmatch(name.lower(), p) for p in pats)
 
     folder = os.path.abspath(folder)
     base = os.path.basename(folder.rstrip("\\/")) or "folder"
@@ -4061,6 +4296,8 @@ def zip_folder(folder: str, dest_dir: str) -> str:
     out_path = os.path.join(dest_dir, base + ".zip")
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         for root, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if not skipped(d)]  # 제외한 폴더는 들어가지도 않는다
+            names = [n for n in names if not skipped(n)]
             rel = os.path.relpath(root, folder)
             arc_root = base if rel == "." else os.path.join(base, rel)
             if not dirs and not names:
@@ -4070,8 +4307,95 @@ def zip_folder(folder: str, dest_dir: str) -> str:
     return out_path
 
 
+# 0.9.0: inbox --open 이 열지 않는 확장자(실행·스크립트·설치 파일). 이런 파일은 폴더에서 선택만 해 보여 준다.
+INBOX_NO_OPEN = {".exe", ".bat", ".cmd", ".com", ".msi", ".scr", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta",
+                 ".jar", ".lnk", ".reg", ".cpl", ".sh", ".command", ".app", ".dmg", ".pkg", ".appimage", ".deb", ".rpm", ".desktop"}
+INBOX_LIST_MAX = 20
+
+
+def inbox_files(folder: Path, limit: int = INBOX_LIST_MAX) -> list[dict]:
+    """받은 폴더의 파일을 최근 것부터 {name, path, size, mtime(UTC ISO)} 로. 폴더·숨김·받는 중(.partial) 파일은 뺀다."""
+    out = []
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return []
+    for e in entries:
+        try:
+            if e.name.startswith(".") or e.name.endswith((".partial", ".part", ".tmp")) or not e.is_file():
+                continue
+            st = e.stat()
+        except OSError:
+            continue
+        out.append({"name": e.name, "path": e.path, "size": st.st_size, "mtime": st.st_mtime})
+    out.sort(key=lambda x: x["mtime"], reverse=True)
+    for x in out:
+        x["mtime"] = datetime.fromtimestamp(x["mtime"], timezone.utc).isoformat()[:19] + "Z"
+    return out[:limit]
+
+
+def reveal_or_open(path: str, reveal: bool) -> None:
+    """파일을 연결된 프로그램으로 열거나(reveal=False) 폴더에서 그 파일을 보여 준다(reveal=True)."""
+    if os.name == "nt":
+        if reveal:
+            subprocess.Popen(["explorer", "/select,", path])
+        else:
+            os.startfile(path)  # type: ignore[attr-defined]
+    elif platform.system() == "Darwin":
+        subprocess.Popen(["open", "-R", path] if reveal else ["open", path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(path) if reveal else path], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_inbox_list(args: list[str]) -> int:
+    """linkmycom inbox --list [폴더] [--json] / --open last [폴더]: 받은 폴더(기본 ~/Downloads)를 보기만 한다(옮기지 않음)."""
+    as_json = "--json" in args
+    open_last = False
+    rest: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--open":
+            if i + 1 >= len(args) or args[i + 1] != "last":
+                die("사용법: linkmycom inbox --open last [폴더]")
+            open_last = True
+            i += 2
+            continue
+        if a not in ("--list", "--json"):
+            rest.append(a)
+        i += 1
+    folder = Path(rest[0]).expanduser() if rest else Path.home() / "Downloads"
+    if not folder.is_dir():
+        die(f"받은 폴더가 없습니다: {folder}")
+    files = inbox_files(folder)
+    if open_last:
+        if not files:
+            die(f"{folder} 에 받은 파일이 없습니다.")
+        newest = files[0]
+        risky = os.path.splitext(newest["name"])[1].lower() in INBOX_NO_OPEN
+        print(c(("폴더에서 보여 줍니다(실행 파일·스크립트는 열지 않음): " if risky else "엽니다: ") + newest["name"], "36"))
+        try:
+            reveal_or_open(newest["path"], risky)
+        except OSError as e:
+            die(f"열지 못했습니다: {e}")
+        return 0
+    if as_json:
+        print(json.dumps([{k: v for k, v in f.items() if k != "path"} for f in files], ensure_ascii=False))
+        return 0
+    if not files:
+        print(f"{folder} 에 받은 파일이 없습니다.")
+        return 0
+    print_table([[f["name"], f"{f['size'] / 1048576:.2f} MiB" if f["size"] >= 1048576 else f"{f['size'] / 1024:.0f} KiB",
+                  f["mtime"].replace("T", " ")[:16]] for f in files], ["이름", "크기", "받은 시각(UTC)"])
+    return 0
+
+
 def cmd_inbox(args: list[str]) -> int:
-    """Taildrop 받은 편지함의 파일을 폴더(기본 Downloads)로 옮긴다. 같은 이름은 번호를 붙여 받는다."""
+    """Taildrop 받은 편지함의 파일을 폴더(기본 Downloads)로 옮긴다. 같은 이름은 번호를 붙여 받는다.
+    0.9.0: --list 는 받은 폴더 최근 파일 보기, --open last 는 가장 최근 파일 열기(옮기지 않음)."""
+    if "--list" in args or "--open" in args:
+        return cmd_inbox_list(args)
     if platform.system() == "Darwin":
         print("macOS 는 Tailscale 앱이 받은 파일을 바로 Downloads 에 둡니다('tailscale file get' 없음). Finder 의 다운로드를 보세요.")
         return 0
@@ -4418,8 +4742,9 @@ def clip_error_text(msg: str, kind: str) -> str:
 
 # ---------------------------------------------------------------- go / ssh (0.8.0).
 
-GO_MENU = [("1", "화면"), ("2", "SSH"), ("3", "파일 보내기"), ("4", "클립보드 보내기"), ("5", "파일 전송 창")]
-GO_USAGE = ("사용법: linkmycom go <이름> [1-5]  (1 화면, 2 SSH, 3 파일 보내기, 4 클립보드 보내기, 5 파일 전송 창)\n"
+GO_MENU = [("1", "화면"), ("2", "SSH"), ("3", "파일 보내기"), ("4", "클립보드 보내기"), ("5", "파일 전송 창"),
+           ("6", "원격 소리 끄기"), ("7", "원격 소리 켜기")]
+GO_USAGE = ("사용법: linkmycom go <이름> [1-7]  (1 화면, 2 SSH, 3 파일 보내기, 4 클립보드 보내기, 5 파일 전송 창, 6 원격 소리 끄기, 7 켜기)\n"
             "  숫자를 빼면 터미널에서 묻는다. 3 은 뒤에 보낼 파일을 줄 수 있다(예: linkmycom go pfl 3 a.txt).")
 
 
@@ -4486,7 +4811,7 @@ def cmd_go(cfg: dict, args: list[str]) -> int:
         except (EOFError, KeyboardInterrupt):
             return 130
         if choice not in {k for k, _ in GO_MENU}:
-            die(f"1~5 중에서 고르세요: {choice or '(빈 입력)'}")
+            die(f"1~7 중에서 고르세요: {choice or '(빈 입력)'}")
     blocks = ssh_config_blocks()
     peer, peers = pick_cached(cfg, blocks, name)
     if choice == "1":
@@ -4507,6 +4832,8 @@ def cmd_go(cfg: dict, args: list[str]) -> int:
         return cmd_send(cfg, files + ["--to", peer["name"]])
     if choice == "4":
         return cmd_clip(cfg, [peer["name"]])
+    if choice in ("6", "7"):  # 0.9.0: 앱 전체의 원격 소리(장비와 무관)
+        return set_remote_audio("off" if choice == "6" else "on")
     return cmd_screen(peers, cfg, blocks, [peer["name"], "--files"])
 
 
@@ -6095,6 +6422,7 @@ def status_data(cfg: dict, latest: dict[str, str], peers: list[dict],
                         "relayed": relayed},
             "received": {"total": total, "last24h": recent}, "forwards": forwards,
             "disk": disk, "updater": updater, "tasks_missing": tasks_missing, "hidden": len(hidden_names(cfg)),
+            "sound": read_app_state(),
             "next": status_next(disk, updater, tasks_missing)}
 
 
@@ -6140,6 +6468,10 @@ def cmd_status(cfg: dict, args: list[str]) -> int:
     rows.append(["받은 파일", f"{data['received']['total']}개", f"24시간 안 {data['received']['last24h']}개"])
     fw = data["forwards"]
     rows.append(["포트 전달", f"{len(fw)}개", "; ".join(f"{f['name']} {','.join(f['specs'])}" for f in fw) or "-"])
+    snd = data.get("sound") or {}
+    if snd:  # 0.9.0: 앱이 lmc-state.json 에 쓴 값(앱이 꺼져 있었거나 옛 판이면 줄 없음)
+        rows.append(["원격 소리", "꺼짐" if snd["remote_audio"] == "off" else "켜짐",
+                     ("앞 세션만" if snd["front_only"] else "모든 세션") + f" · 보내는 중 {snd['sending']} · 대기 {snd['queued']}"])
     for label, key in (("디스크", "disk"), ("업데이터", "updater")):
         item = data.get(key)
         if item:
@@ -7665,11 +7997,15 @@ COMMAND_HELP = {
              "  원격 PC 에서 'doctor --fix --no-admin'(관리자 권한 없는 복구: 키 갱신 예약·키 갱신·꺼진 타워 시작·타워 예약 작업 등록)을\n"
              "  돌리고 PC 별 결과 표를 보인다. CLI 0.7.0 미만 PC 는 건너뛴다. -n 은 각 PC 의 할 일만.\n"
              "linkmycom fleet rollback <이름|이름,이름|all> cli [-n]\n  fleet update 가 남긴 .prev 로 그 PC 들의 CLI 설치본을 되돌린다.",
-    "send": "linkmycom send <파일·폴더...> --to <이름,이름,...> [--no-zip] [--force]\n"
+    "send": "linkmycom send <파일·폴더...> [--to <이름,이름,...|last>] [--no-zip] [--force] [--exclude 패턴,...] [--json]\n"
             "  Taildrop(tailscale file cp)으로 보낸다. 대상마다 한 번에 모든 파일, 대상은 최대 3곳 병렬. 대상마다 결과 한 줄.\n"
-            "  0.8.0: 폴더는 zip 으로 묶어 보내고(임시 zip 은 보낸 뒤 지움, --no-zip 이면 거부), 꺼진 PC 는 건너뛴다(--force 로 보냄).",
-    "go": "linkmycom go <이름> [1-5] [파일...]\n"
-          "  그 장비에서 할 일을 숫자 하나로 고른다: 1 화면, 2 SSH, 3 파일 보내기(Taildrop), 4 클립보드 보내기, 5 파일 전송 창.\n"
+            "  0.8.0: 폴더는 zip 으로 묶어 보내고(임시 zip 은 보낸 뒤 지움, --no-zip 이면 거부), 꺼진 PC 는 건너뛴다(--force 로 보냄).\n"
+            "  0.9.0: --to last 또는 --to 를 빼면 마지막으로 보낸 대상(clip 의 마지막 대상과 따로 기억). 터미널에서는 대상마다 진행·경과·\n"
+            "  남은 시간을 한 줄로 보인다(파일을 하나씩 보냄, 파이프·--json 이면 지금처럼 한 번에). --exclude 는 폴더 zip 에서 뺄 이름·패턴\n"
+            "  (예: node_modules,.git,*.tmp), zip 이 커지면 보내기 전에 크기를 알린다. --json 은 대상별 결과를 JSON 한 줄씩.",
+    "go": "linkmycom go <이름> [1-7] [파일...]\n"
+          "  그 장비에서 할 일을 숫자 하나로 고른다: 1 화면, 2 SSH, 3 파일 보내기(Taildrop), 4 클립보드 보내기, 5 파일 전송 창,\n"
+          "  6 원격 소리 끄기, 7 원격 소리 켜기(이 PC 앱 전체에 적용, 이름은 쓰지 않음).\n"
           "  숫자를 빼면 터미널에서 묻고, 비대화형이면 사용법만 낸다. 3 은 뒤에 보낼 파일을 줄 수 있다(linkmycom go pfl 3 a.txt).",
     "ssh": "linkmycom ssh <이름> [--tab] [-n] [ssh 인자...]\n"
            "  이름으로 접속한다(linkmycom <이름> 과 같다. 이름이 하위 명령과 겹쳐도 됨). --tab 은 Windows Terminal 새 탭\n"
@@ -7684,7 +8020,14 @@ COMMAND_HELP = {
            "  그 Mac 의 앱 서버(--server)를 launchctl kickstart -k gui/<uid>/io.github.jekim14.LinkMyCom_server 로 다시 띄운다\n"
            "  (안 되면 --server 프로세스를 끝내 launchd 가 다시 띄우게 함). 권한을 켠 뒤 반영할 때 쓴다. <이름> 에 self 는 이 Mac.",
     "inbox": "linkmycom inbox [폴더] [--wait]\n  Taildrop 으로 받은 파일을 폴더(기본 ~/Downloads)로 옮긴다(같은 이름은 번호를 붙임).\n"
-             "  --wait: 받은 파일이 없으면 올 때까지 기다림. macOS 는 앱이 Downloads 에 바로 두므로 안내만 한다.",
+             "  --wait: 받은 파일이 없으면 올 때까지 기다림. macOS 는 앱이 Downloads 에 바로 두므로 안내만 한다.\n"
+             "linkmycom inbox --list [폴더] [--json]\n  받은 폴더의 최근 파일 20개(이름·크기·시각)를 본다(옮기지 않음).\n"
+             "linkmycom inbox --open last [폴더]\n  가장 최근에 받은 파일을 연결된 프로그램으로 연다(실행 파일·스크립트는 열지 않고 폴더만 보임).",
+    "mute": "linkmycom mute [on|off|toggle|status] [--json]\n"
+            "  이 PC 의 LinkMyCom 앱에서 모든 원격 세션의 소리를 한 번에 끄거나(off) 켠다(on). 인자가 없으면 toggle.\n"
+            "  앱이 `--lmc-action mute <on|off|toggle>` 로 떠 있는 창에 넘긴다(창은 앞으로 오지 않음). 새 세션도 조용히 열린다.\n"
+            "  status 는 앱이 lmc-state.json 에 쓴 값(원격 소리·앞 세션만·보내는 중·대기)을 읽기만 한다.\n"
+            "  on 은 원격 소리 '켜짐'(들림), off 는 '꺼짐'(안 들림)이다. 장비별 소리 설정은 바뀌지 않는다.",
     "forward": "linkmycom forward <이름> [<로컬포트:원격포트>|<로컬포트:원격호스트:원격포트> ...] [--bg] [-n]\n"
                "  ssh -N -L 로 이 PC 의 127.0.0.1:로컬포트 를 그 PC 의 포트로 잇는다(Ctrl+C 로 끝). -n 은 명령만 출력.\n"
                "  규칙을 빼면 'set <이름> forward=8080:80,...' 로 저장한 규칙을 쓴다. --bg 는 창 없이 띄우고 pid·규칙을\n"
@@ -7711,7 +8054,8 @@ COMPLETION_WORDS = {
     "fleet": ["status", "update", "fix", "rollback", "cli", "tower", "native", "--json", "--apply", "--wait", "-n"],
     "profiles": ["windows-terminal", "iterm", "-n"],
     "status": ["--json"],
-    "inbox": ["--wait"],
+    "inbox": ["--wait", "--list", "--open"],
+    "mute": ["on", "off", "toggle", "status", "--json"],
     "list": ["--all", "--json"],
     "maintain": ["--quiet", "-n"],
     "sessions": ["list", "close", "-n"],
@@ -7720,9 +8064,9 @@ HOST_COMMANDS = ["set", "unset", "resolve", "screen", "display", "doctor", "exec
                  "history", "hostkey", "open", "cp", "wake", "audit", "hide", "unhide", "forget", "go", "ssh", "mac"]
 # 호스트 이름과 함께 옵션도 완성하는 명령.
 COMPLETION_HOST_FLAGS = {
-    "screen": ["--gather", "--files", "--terminal", "--forward"],
+    "screen": ["--gather", "--files", "--terminal", "--forward", "--mute", "--unmute"],
     "doctor": ["--all", "--json", "--fix", "-n", "--no-admin", "--permissions", "--yes"],
-    "go": ["1", "2", "3", "4", "5"],
+    "go": ["1", "2", "3", "4", "5", "6", "7"],
     "ssh": ["--tab", "-n"],
     "mac": ["settings", "vnc", "restart-server", "screen", "accessibility", "input", "--watch"],
     "forget": ["-n"],
@@ -7730,7 +8074,7 @@ COMPLETION_HOST_FLAGS = {
     "forward": ["-n", "--bg", "list", "stop"],
     "history": ["--since"],
     "hostkey": ["reset", "--yes", "-n"],
-    "send": ["--to", "--no-zip", "--force"],
+    "send": ["--to", "--no-zip", "--force", "--exclude", "--json", "last"],
     "clip": ["all", "--text", "--file", "--image"],
     "open": ["-n"],
     "cp": ["-r", "-n"],
@@ -7890,6 +8234,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_send(cfg, argv[1:])
     if sub == "inbox":
         return cmd_inbox(argv[1:])
+    if sub == "mute":
+        return cmd_mute(argv[1:])
     if sub == "clip":
         return cmd_clip(cfg, argv[1:])
     if sub == "maintain":

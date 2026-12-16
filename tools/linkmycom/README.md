@@ -100,6 +100,10 @@ GitHub 계정만으로는 신뢰가 부족하므로 0.4.4 부터 목록에 서�
 
 확인 순서는 서명 → SHA256 → `compile()` 문법 → 버전이며, 하나라도 어긋나면 설치된 파일을 그대로 둡니다. 받은 바이트를 그대로 써서 교체합니다. 같은 거울의 sha256 은 무결성만 보장하므로 진본성은 서명이 맡습니다.
 
+0.9.1 에서 고친 것.
+
+- PowerShell 7 창에서 `lmc update --all` 을 부르면 자식 Windows PowerShell 5.1 이 7 의 모듈 경로(`PSModulePath`)를 물려받아 `Get-FileHash` 를 찾지 못하고 타워 업데이터가 종료 코드 1 로 끝났습니다. 이제 lmc 가 시작할 때 7 전용 경로만 빼고 자식에게 넘깁니다. 예약 작업으로 도는 자동 업데이트는 원래 영향이 없었습니다.
+
 0.9.0 에서 더한 것.
 
 - `lmc mute [on|off|toggle|status]`: 이 PC 의 LinkMyCom 앱(0.11.0~)에서 연 모든 원격 세션의 소리를 한 번에 끄거나(`off`) 켠다(`on`). 인자가 없으면 `toggle`. 앱을 `--lmc-action mute <값>` 으로 분리 실행해 떠 있는 앱 창에 넘기며 창을 앞으로 올리지 않는다. `status` 는 앱이 `lmc-state.json`(`lmc-recent.json` 옆: Windows `%APPDATA%\LinkMyCom`, 그 밖은 `~/Library/Application Support/LinkMyCom`)에 쓴 값(원격 소리·앞 세션만·보내는 중·대기)을 읽기만 한다. `lmc screen <이름> --mute|--unmute` 는 연결 전에 같은 설정을 보내고, `lmc status`(`--json` 의 `sound`)에도 한 줄이 붙는다. `lmc go <이름> 6|7` 은 소리 끄기·켜기.

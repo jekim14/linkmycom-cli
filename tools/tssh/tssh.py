@@ -96,7 +96,7 @@ from pathlib import Path
 
 # difflib·tempfile·threading·urllib.request·concurrent.futures 는 쓰는 함수 안에서 늦게 임포트한다(시작 시간 절약).
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 # linkmycom(옛 tssh)은 LinkMyCom 저장소(jekim14/linkmycom, 비공개)의 tools/linkmycom 에서 개발하고, 공개 거울 저장소
 # jekim14/linkmycom-cli(옛 jekim14/tssh)의 같은 경로로 배포한다. 거울은 옛 설치본을 위해 tools/tssh/ 에도 같은 파일을 둔다. 업데이트·공개키 목록·설치 스크립트는 인증 없이 받을 수 있는 거울에서 가져온다.
@@ -8157,8 +8157,42 @@ def cmd_help(args: list[str]) -> int:
     return 0
 
 
+def windows_ps_module_path(value: str) -> str:
+    """0.9.1: PSModulePath 에서 PowerShell 7 전용 경로를 뺀 값(Windows PowerShell 5.1 에 넘길 것).
+
+    PowerShell 7 에서 lmc 를 부르면 그 PSModulePath 를 물려받은 powershell.exe(5.1)가 7 의 모듈을 먼저 읽어
+    Get-FileHash 등을 찾지 못한다(타워 업데이터가 종료 코드 1). 경로 조각에 'PowerShell'(WindowsPowerShell 이 아님)
+    이나 'Microsoft.PowerShell_'(스토어판 7)이 든 항목만 뺀다."""
+    kept = []
+    for entry in value.split(";"):
+        parts = [p.lower() for p in re.split(r"[\\/]+", entry.strip()) if p]
+        if not parts:
+            continue
+        if "powershell" in parts or any(p.startswith("microsoft.powershell_") for p in parts):
+            continue
+        kept.append(entry)
+    return ";".join(kept)
+
+
+def scrub_windows_ps_env() -> None:
+    """Windows 에서 이 프로세스(와 자식 powershell.exe)의 PSModulePath 를 5.1 에 맞게 고친다. 다 빠지면 지운다."""
+    if os.name != "nt":
+        return
+    current = os.environ.get("PSModulePath")
+    if not current:
+        return
+    fixed = windows_ps_module_path(current)
+    if fixed == current:
+        return
+    if fixed:
+        os.environ["PSModulePath"] = fixed
+    else:
+        os.environ.pop("PSModulePath", None)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    scrub_windows_ps_env()
     # Windows 에서 파이프·Git Bash 로 출력할 때 cp949 로 한글이 깨지지 않도록 UTF-8 로 고정한다.
     if not os.environ.get("PYTHONIOENCODING"):
         for stream in (sys.stdout, sys.stderr):

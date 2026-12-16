@@ -104,7 +104,7 @@ class MuteTests(unittest.TestCase):
             audio.assert_called_once_with(want)
 
     def test_version_and_linux_app_path(self):
-        self.assertEqual(linkmycom.__version__, "0.9.0")
+        self.assertEqual(linkmycom.__version__, "0.9.1")
         seen = []
 
         def fake_find(*cands):

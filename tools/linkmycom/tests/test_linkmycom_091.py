@@ -19,7 +19,7 @@ PS7 = ";".join([
 
 class PsModulePathTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(linkmycom.__version__, "0.9.1")
+        self.assertEqual(linkmycom.__version__, "0.10.0")
 
     def test_drops_only_powershell7_entries(self):
         self.assertEqual(linkmycom.windows_ps_module_path(PS7),

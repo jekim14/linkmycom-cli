@@ -100,6 +100,12 @@ GitHub 계정만으로는 신뢰가 부족하므로 0.4.4 부터 목록에 서�
 
 확인 순서는 서명 → SHA256 → `compile()` 문법 → 버전이며, 하나라도 어긋나면 설치된 파일을 그대로 둡니다. 받은 바이트를 그대로 써서 교체합니다. 같은 거울의 sha256 은 무결성만 보장하므로 진본성은 서명이 맡습니다.
 
+0.10.0 에서 더한 것.
+
+- `lmc get <이름> --list [--folder downloads|desktop|documents|home|<절대경로>] [--limit N] [--json]`: 다른 PC 폴더(기본 Downloads)의 맨 윗단계 파일·폴더를 최근 수정순으로 본다(숨김·시스템 항목 제외, 기본 50개, 최대 500). Windows 는 PowerShell 로 Desktop·Documents 는 `GetFolderPath`, Downloads 는 Shell Folders 레지스트리(없으면 `%USERPROFILE%\Downloads`)로 풀고, macOS·Linux 는 python3 로 `xdg-user-dir`(Linux)나 `~/Downloads` 등을 쓴다. 원격 스크립트는 파일 나열만 한다.
+- `lmc get <이름> <원격 경로>... [--to <로컬 폴더>] [--json]`: 고른 파일·폴더를 scp 로 가져온다(폴더는 `-r`, Windows 대상은 `-O`). 기본 저장 위치는 이 PC 의 Downloads. 같은 이름이 있으면 `이름 (1).확장자` 로 저장해 덮어쓰지 않는다(임시 폴더에 받은 뒤 이름을 바꿔 옮김). 줄바꿈·NUL 이 든 경로는 거부한다. 기록은 `lmc history` 에 `get` 으로 남는다.
+- 경로 없이 `lmc get <이름>` 을 터미널에서 부르면 그 PC 의 Downloads 목록을 번호로 보여 주고 `가져올 번호(예 1,3-5, 엔터면 취소)` 를 묻는다. 터미널이 아니면 사용법을 내고 종료 코드 2.
+- `--json`(화면공유 앱이 부른다): `--list` 는 `{"device","os","folder","path","entries":[{"name","path","size","mtime","dir"}]}` 한 객체, 실패는 `{"device","error"}` 와 종료 1. 가져오기는 경로마다 `{"path","saved","ok","bytes","error"}` 한 줄과 마지막 `{"done":true,"ok","failed","to"}`, 모두 성공일 때만 종료 0.
 0.9.1 에서 고친 것.
 
 - PowerShell 7 창에서 `lmc update --all` 을 부르면 자식 Windows PowerShell 5.1 이 7 의 모듈 경로(`PSModulePath`)를 물려받아 `Get-FileHash` 를 찾지 못하고 타워 업데이터가 종료 코드 1 로 끝났습니다. 이제 lmc 가 시작할 때 7 전용 경로만 빼고 자식에게 넘깁니다. 예약 작업으로 도는 자동 업데이트는 원래 영향이 없었습니다.

@@ -55,6 +55,8 @@
                                  ssh -N -L 로 포트 잇기(--bg: 백그라운드, 규칙을 빼면 set <이름> forward=.. 저장 규칙)
   linkmycom open <이름> [경로]        그 PC 의 공유 폴더 열기(Windows 탐색기 UNC 경로, macOS smb://)
   linkmycom cp [-r] <원본...> <이름>:<경로> | cp <이름>:<경로>... <로컬>   scp 로 복사(Windows 대상은 scp -O)
+  linkmycom get <이름> --list [--folder downloads|desktop|documents|home|<경로>] [--limit N] [--json]
+  linkmycom get <이름> <원격 경로>... [--to <로컬 폴더>] [--json]   다른 PC 의 최근 파일을 보고 scp 로 가져오기(덮어쓰지 않음)
   linkmycom wake <이름> [--via <켜진 PC>] [-n]   doctor 가 모은 MAC 주소로 같은 LAN 의 켜진 PC 에서 매직 패킷
   linkmycom profiles windows-terminal|iterm [-n]   PC 마다 터미널 프로필(관리 표시가 있는 파일만 다시 씀)
   linkmycom audit [이름|all] [--since 7d] [--json]   들어온 SSH 접속을 키 주석으로 풀어 누가·언제·어디서 표
@@ -96,7 +98,7 @@ from pathlib import Path
 
 # difflib·tempfile·threading·urllib.request·concurrent.futures 는 쓰는 함수 안에서 늦게 임포트한다(시작 시간 절약).
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 
 # linkmycom(옛 tssh)은 LinkMyCom 저장소(jekim14/linkmycom, 비공개)의 tools/linkmycom 에서 개발하고, 공개 거울 저장소
 # jekim14/linkmycom-cli(옛 jekim14/tssh)의 같은 경로로 배포한다. 거울은 옛 설치본을 위해 tools/tssh/ 에도 같은 파일을 둔다. 업데이트·공개키 목록·설치 스크립트는 인증 없이 받을 수 있는 거울에서 가져온다.
@@ -128,7 +130,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
 SUBCOMMANDS = {"list", "ls", "set", "unset", "resolve", "export", "config", "update", "version", "help", "last",
                "setup", "keys", "display", "screen", "password", "doctor", "completion",
                "send", "inbox", "exec", "fleet", "forward", "clip", "maintain", "history", "hostkey", "sessions",
-               "open", "cp", "wake", "profiles", "audit", "status", "hide", "unhide", "forget", "go", "ssh", "mac", "mute"}
+               "open", "cp", "wake", "profiles", "audit", "status", "hide", "unhide", "forget", "go", "ssh", "mac", "mute", "get"}
 HOSTS_CACHE_PATH = CONFIG_DIR / "hosts.txt"
 SSH_DIR = Path.home() / ".ssh"
 LOCAL_KEY = SSH_DIR / "id_ed25519"
@@ -7146,6 +7148,464 @@ def cmd_cp(cfg: dict, args: list[str]) -> int:
         die(f"scp 를 실행하지 못했습니다: {e}")
 
 
+# ---------------------------------------------------------------- 다른 PC 의 파일 가져오기 (get, 0.10.0).
+
+GET_USAGE = ("사용법: linkmycom get <이름> --list [--folder downloads|desktop|documents|home|<절대경로>] [--limit N] [--json]\n"
+             "        linkmycom get <이름> <원격 경로>... [--to <로컬 폴더>] [--json]\n"
+             "        linkmycom get <이름>          (터미널이면 그 PC 의 Downloads 목록에서 번호로 고르기)")
+GET_FOLDERS = ("downloads", "desktop", "documents", "home")
+GET_LIST_DEFAULT = 50
+GET_LIST_MAX = 500
+GET_MARK = "LMCGET|"
+CMD_LINE_MAX = 8191  # Windows 명령줄 길이 한도
+
+
+def get_path_problem(path: str) -> str:
+    """원격 경로가 안전하지 않은 이유(Korean). 쓸 수 있으면 빈 문자열."""
+    if not path or not path.strip():
+        return "경로가 비어 있습니다"
+    if "\n" in path or "\r" in path or "\0" in path:
+        return "경로에 줄바꿈이나 NUL 문자가 있어 가져올 수 없습니다"
+    return ""
+
+
+def is_absolute_remote(path: str) -> bool:
+    return path.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", path)) or path.startswith("\\\\")
+
+
+def parse_get_args(args: list[str]) -> dict:
+    """'get <이름> [--list] [--folder X] [--limit N] [--to 폴더] [--json] [경로...]' 를 딕셔너리로. 잘못이면 사용법과 함께 종료 1."""
+    out: dict = {"name": "", "paths": [], "list": False, "folder": "downloads", "folder_given": False,
+                 "limit": GET_LIST_DEFAULT, "to": None, "json": False}
+    pos: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        val = None
+        for flag in ("--folder", "--limit", "--to"):
+            if a == flag:
+                if i + 1 >= len(args):
+                    die(f"{flag} 뒤에 값이 없습니다.\n{GET_USAGE}")
+                val = args[i + 1]
+                i += 1
+                break
+            if a.startswith(flag + "="):
+                val = a[len(flag) + 1:]
+                a = flag
+                break
+        if a == "--list":
+            out["list"] = True
+        elif a == "--json":
+            out["json"] = True
+        elif a == "--folder":
+            out["folder"], out["folder_given"] = val, True
+        elif a == "--limit":
+            try:
+                n = int(val)
+            except (TypeError, ValueError):
+                die(f"--limit 에는 숫자를 쓰세요: {val}\n{GET_USAGE}")
+            out["limit"] = max(1, min(GET_LIST_MAX, n))
+        elif a == "--to":
+            out["to"] = val
+        elif a.startswith("-") and len(a) > 1 and a != "--":
+            die(f"알 수 없는 옵션 {a}.\n{GET_USAGE}")
+        else:
+            pos.append(a)
+        i += 1
+    if not pos:
+        die(GET_USAGE, 2)
+    out["name"], out["paths"] = pos[0], pos[1:]
+    if out["list"] and out["paths"]:
+        die("--list 와 원격 경로는 함께 쓸 수 없습니다.\n" + GET_USAGE)
+    return out
+
+
+def normalize_get_folder(folder: str) -> tuple[str, str]:
+    """(키, 절대경로 또는 ''). 키는 downloads|desktop|documents|home|path. 절대경로가 아닌 임의 문자열은 ValueError."""
+    key = (folder or "downloads").strip()
+    if key.lower() in GET_FOLDERS:
+        return key.lower(), ""
+    problem = get_path_problem(key)
+    if problem:
+        raise ValueError(problem)
+    if not is_absolute_remote(key):
+        raise ValueError(f"--folder 는 downloads, desktop, documents, home 이나 절대 경로여야 합니다: {key}")
+    return "path", key
+
+
+def ps_quote(text: str) -> str:
+    """PowerShell 작은따옴표 문자열 리터럴."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def get_list_ps(key: str, custom: str, limit: int) -> str:
+    """Windows 원격 목록 스크립트(소켓·네트워크 코드 없음, 파일 나열만). 줄 형식: LMCGET|DIR|폴더, LMCGET|d/f|크기|mtime|전체경로."""
+    shell_folders = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"
+    lines = [
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        "$k = " + ps_quote(key),
+        "$p = $null",
+        "if ($k -eq 'downloads') { $p = (Get-ItemProperty -LiteralPath " + ps_quote(shell_folders) +
+        ").'{374DE290-123F-4565-9164-39C4925E467B}'; if (-not $p) { $p = Join-Path $env:USERPROFILE 'Downloads' } }",
+        "elseif ($k -eq 'desktop') { $p = [Environment]::GetFolderPath('Desktop') }",
+        "elseif ($k -eq 'documents') { $p = [Environment]::GetFolderPath('MyDocuments') }",
+        "elseif ($k -eq 'home') { $p = $env:USERPROFILE }",
+        "else { $p = " + ps_quote(custom) + " }",
+        "if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Container)) { 'LMCGET|ERR|folder not found'; exit 0 }",
+        "'LMCGET|DIR|' + $p",
+        "$epoch = [datetime]'1970-01-01'",
+        "Get-ChildItem -LiteralPath $p -Force | Where-Object { -not ($_.Attributes -band 6) -and -not $_.Name.StartsWith('.') } | "
+        "Sort-Object LastWriteTimeUtc -Descending | Select-Object -First " + str(int(limit)) + " | ForEach-Object { "
+        "$d = $_.PSIsContainer; $sz = 0; if (-not $d) { $sz = $_.Length }; "
+        "$t = [int64](($_.LastWriteTimeUtc - $epoch).TotalSeconds); "
+        "'LMCGET|' + $(if ($d) { 'd' } else { 'f' }) + '|' + $sz + '|' + $t + '|' + $_.FullName }",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def get_list_py(key: str, custom: str, limit: int) -> str:
+    """macOS·Linux 원격 목록 스크립트(표준 입력으로 python3 에 넘김). 출력 줄 형식은 get_list_ps 와 같다."""
+    return (
+        "import os, stat, subprocess, sys\n"
+        f"K = {key!r}\nCUSTOM = {custom!r}\nLIM = {int(limit)}\n"
+        "home = os.path.expanduser('~')\n"
+        "def xdg(name, fallback):\n"
+        "    if sys.platform.startswith('linux'):\n"
+        "        try:\n"
+        "            p = subprocess.Popen(['xdg-user-dir', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE,\n"
+        "                                 universal_newlines=True).communicate(timeout=5)[0].strip()\n"
+        "        except Exception:\n"
+        "            p = ''\n"
+        "        if p and os.path.isdir(p):\n"
+        "            return p\n"
+        "    return os.path.join(home, fallback)\n"
+        "if K == 'downloads': p = xdg('DOWNLOAD', 'Downloads')\n"
+        "elif K == 'desktop': p = xdg('DESKTOP', 'Desktop')\n"
+        "elif K == 'documents': p = xdg('DOCUMENTS', 'Documents')\n"
+        "elif K == 'home': p = home\n"
+        "else: p = CUSTOM\n"
+        "def out(s):\n"
+        "    sys.stdout.buffer.write(os.fsencode(s + '\\n'))\n"
+        "if not os.path.isdir(p):\n"
+        "    out('LMCGET|ERR|folder not found'); sys.exit(0)\n"
+        "p = os.path.abspath(p)\n"
+        "rows = []\n"
+        "for e in os.scandir(p):\n"
+        "    if e.name.startswith('.') or '\\n' in e.name or '\\r' in e.name:\n"
+        "        continue\n"
+        "    try:\n"
+        "        st = os.stat(e.path)\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    d = stat.S_ISDIR(st.st_mode)\n"
+        "    rows.append((int(st.st_mtime), 'd' if d else 'f', 0 if d else st.st_size, e.path))\n"
+        "rows.sort(key=lambda r: r[0], reverse=True)\n"
+        "out('LMCGET|DIR|' + p)\n"
+        "for t, kind, size, path in rows[:LIM]:\n"
+        "    out('LMCGET|%s|%d|%d|%s' % (kind, size, t, path))\n"
+    )
+
+
+def get_list_command(os_name: str, key: str, custom: str, limit: int) -> tuple[str, str | None]:
+    """(원격 명령, 표준 입력). Windows 는 PowerShell -EncodedCommand(표준 입력 없음), 그 밖은 python3 에 스크립트를 표준 입력으로."""
+    if os_name == "windows":
+        cmd = "powershell -NoProfile -NonInteractive -EncodedCommand " + encode_ps(get_list_ps(key, custom, limit))
+        if len(cmd) > CMD_LINE_MAX - 200:
+            raise ValueError("폴더 경로가 너무 길어 원격 명령줄 한도를 넘습니다")
+        return cmd, None
+    return "if command -v python3 >/dev/null 2>&1; then python3 -; else python -; fi", get_list_py(key, custom, limit)
+
+
+def parse_get_listing(text: str) -> tuple[str, list[dict], str]:
+    """원격 목록 출력 → (폴더 경로, 항목들, 오류). 항목은 name·path·size·mtime·dir. 수정 시각이 새것부터."""
+    folder, entries, error = "", [], ""
+    for raw in (text or "").splitlines():
+        line = raw.lstrip("\ufeff").rstrip("\r")
+        if not line.startswith(GET_MARK):
+            continue
+        parts = line[len(GET_MARK):].split("|", 1)
+        if parts[0] == "ERR":
+            error = parts[1] if len(parts) > 1 else "error"
+        elif parts[0] == "DIR":
+            folder = parts[1] if len(parts) > 1 else ""
+        elif parts[0] in ("d", "f"):
+            fields = line[len(GET_MARK):].split("|", 3)
+            if len(fields) != 4:
+                continue
+            try:
+                size, mtime = int(fields[1]), int(fields[2])
+            except ValueError:
+                continue
+            path = fields[3]
+            base = re.split(r"[\\/]", path.rstrip("\\/"))[-1] or path
+            entries.append({"name": base, "path": path, "size": 0 if fields[0] == "d" else size, "mtime": mtime,
+                            "dir": fields[0] == "d"})
+    entries.sort(key=lambda e: e["mtime"], reverse=True)
+    return folder, entries, error
+
+
+def get_os_name(peer: dict) -> str:
+    name = str(peer.get("os") or "").lower()
+    return name if name in ("windows", "macos", "linux") else ("macos" if name in ("darwin", "mac") else "linux")
+
+
+def fetch_listing(peer: dict, cfg: dict, blocks: list[dict], folder: str, limit: int) -> dict:
+    """원격 폴더 목록을 읽어 JSON 계약의 객체로. 실패는 {"device", "error"}."""
+    device = peer["name"]
+    try:
+        key, custom = normalize_get_folder(folder)
+        cmd, stdin_text = get_list_command(get_os_name(peer), key, custom, limit)
+    except ValueError as e:
+        return {"device": device, "error": str(e)}
+    rc, out, err = run_remote(peer, cfg, blocks, [cmd], stdin_text=stdin_text, timeout=60)
+    text = (out or "") + "\n" + (err or "")
+    if HOSTKEY_FAILED in text:
+        return {"device": device, "error": "호스트 키가 바뀌었습니다(linkmycom hostkey reset 으로 지문을 확인한 뒤 다시 등록)"}
+    path, entries, error = parse_get_listing(out)
+    if error:
+        return {"device": device, "error": "그 PC 에 그 폴더가 없습니다" + (f": {custom}" if custom else "")}
+    if not path:
+        if rc == 124:
+            return {"device": device, "error": "그 PC 가 시간 안에 답하지 않았습니다"}
+        if "python" in text.lower() and ("not found" in text.lower() or "command not found" in text.lower()):
+            return {"device": device, "error": "그 PC 에 파이썬 3 이 없어 목록을 읽지 못했습니다"}
+        return {"device": device, "error": f"SSH 로 목록을 읽지 못했습니다: {last_line(err or out, '출력 없음')}"}
+    return {"device": device, "os": get_os_name(peer), "folder": key, "path": path, "entries": entries[:limit]}
+
+
+def format_get_size(n: int) -> str:
+    size = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{n} B"
+
+
+def print_get_table(result: dict) -> None:
+    """번호·이름·크기·수정 시각 표."""
+    entries = result["entries"]
+    print(c(f"{result['device']}  {result['path']}  ({len(entries)}개, 최근 수정순)", "36"))
+    if not entries:
+        print("(비어 있습니다)")
+        return
+    width = max(4, min(60, max(len(e["name"]) + (1 if e["dir"] else 0) for e in entries)))
+    print(f"{'번호':>4}  {'이름'.ljust(width)}  {'크기':>10}  수정 시각")
+    for i, e in enumerate(entries, 1):
+        name = e["name"] + ("/" if e["dir"] else "")
+        if len(name) > width:
+            name = name[:width - 1] + "…"
+        when = datetime.fromtimestamp(e["mtime"]).strftime("%Y-%m-%d %H:%M") if e["mtime"] > 0 else "-"
+        print(f"{i:>4}  {name.ljust(width)}  {('-' if e['dir'] else format_get_size(e['size'])):>10}  {when}")
+
+
+def parse_number_selection(text: str, count: int) -> list[int]:
+    """'1,3-5' → [1, 3, 4, 5](1부터, 중복 제거, 입력 순서). 범위 밖이나 잘못된 조각이면 ValueError."""
+    picked: list[int] = []
+    for part in re.split(r"[,\s]+", (text or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part)
+        if not m:
+            raise ValueError(f"알 수 없는 번호: {part}")
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) else lo
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo < 1 or hi > count:
+            raise ValueError(f"번호는 1~{count} 사이여야 합니다: {part}")
+        for n in range(lo, hi + 1):
+            if n not in picked:
+                picked.append(n)
+    return picked
+
+
+def unique_local_path(directory: Path, name: str, is_dir: bool = False) -> Path:
+    """덮어쓰지 않는 저장 경로: 있으면 'name (1).ext', 'name (2).ext' ... (폴더는 확장자를 나누지 않는다)."""
+    target = directory / name
+    if not (target.exists() or target.is_symlink()):
+        return target
+    stem, suffix = (name, "") if is_dir else (Path(name).stem, Path(name).suffix)
+    if not stem:  # '.bashrc' 같은 이름
+        stem, suffix = name, ""
+    n = 1
+    while True:
+        cand = directory / f"{stem} ({n}){suffix}"
+        if not (cand.exists() or cand.is_symlink()):
+            return cand
+        n += 1
+
+
+def remote_basename(path: str) -> str:
+    return re.split(r"[\\/]", path.rstrip("\\/"))[-1]
+
+
+def scp_remote_spec(target: str, path: str, os_name: str) -> str:
+    """scp 원본 인자 '사용자@주소:경로'. Windows 는 옛 프로토콜(-O)이 원격 셸을 거치므로 슬래시로 바꿔 큰따옴표로 감싼다."""
+    if os_name == "windows":
+        return f'{target}:"{path.replace(chr(92), "/")}"'
+    return f"{target}:{path}"
+
+
+def path_bytes(path: Path) -> int:
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    except OSError:
+        return 0
+
+
+def scp_error_text(rc: int, err: str) -> str:
+    low = (err or "").lower()
+    if "no such file" in low or "not a regular file" in low or "cannot find" in low:
+        return "원격에 그 경로가 없습니다"
+    if "permission denied" in low:
+        return "권한이 없습니다(원격 파일 읽기 또는 SSH 인증 거부)"
+    if HOSTKEY_FAILED in (err or ""):
+        return "호스트 키가 바뀌었습니다(linkmycom hostkey reset 으로 지문을 확인한 뒤 다시 등록)"
+    if "timed out" in low or "connection refused" in low or "no route" in low:
+        return "그 PC 에 SSH 로 닿지 못했습니다"
+    return f"scp 실패(코드 {rc}): {last_line(err, '출력 없음')}"
+
+
+def fetch_one(peer: dict, cfg: dict, blocks: list[dict], remote: str, to_dir: Path) -> dict:
+    """원격 경로 하나를 임시 폴더로 scp 한 뒤 덮어쓰지 않는 이름으로 옮긴다. {"path","saved","ok","bytes","error"}."""
+    result = {"path": remote, "saved": None, "ok": False, "bytes": 0, "error": None}
+    problem = get_path_problem(remote)
+    if not problem and get_os_name(peer) == "windows" and '"' in remote:
+        problem = "Windows 경로에는 큰따옴표를 쓸 수 없습니다"
+    if problem:
+        result["error"] = problem
+        return result
+    base = remote_basename(remote)
+    if not base or base in (".", "..") or base.endswith(":"):
+        result["error"] = "가져올 파일이나 폴더 이름을 알 수 없는 경로입니다(드라이브·루트 전체는 가져오지 않습니다)"
+        return result
+    import tempfile
+
+    tmp = None
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix=".lmc-get-", dir=str(to_dir)))
+        os_name = get_os_name(peer)
+        scp, opts, target = scp_base(peer, cfg, blocks, BATCH_SSH_OPTS)
+        cmd = [scp] + (["-O"] if os_name == "windows" else []) + ["-r", "-q"] + opts + \
+            [scp_remote_spec(target, remote, os_name), str(tmp)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL)
+        except OSError as e:
+            result["error"] = f"scp 를 실행하지 못했습니다: {e}"
+            return result
+        if r.returncode != 0:
+            result["error"] = scp_error_text(r.returncode, r.stderr)
+            return result
+        got = sorted(tmp.iterdir())
+        if not got:
+            result["error"] = "받은 파일이 없습니다"
+            return result
+        src = next((p for p in got if p.name == base), got[0])
+        is_dir = src.is_dir() and not src.is_symlink()
+        for _ in range(20):  # 같은 순간 다른 곳에서 같은 이름이 생겨도 덮어쓰지 않는다
+            dest = unique_local_path(to_dir, src.name, is_dir)
+            try:
+                os.rename(src, dest)
+                break
+            except FileExistsError:
+                continue
+        else:
+            result["error"] = "저장할 이름을 정하지 못했습니다"
+            return result
+        result.update(saved=str(dest), ok=True, bytes=path_bytes(dest))
+        return result
+    except OSError as e:
+        result["error"] = f"저장하지 못했습니다: {e}"
+        return result
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def local_downloads_dir() -> Path:
+    return Path.home() / "Downloads"
+
+
+def cmd_get(cfg: dict, args: list[str]) -> int:
+    """다른 PC 의 최근 파일을 보고(--list) scp 로 가져온다. --json 은 앱이 읽는 고정 형식(한 객체 / 경로마다 한 줄 + 마무리 줄)."""
+    opts = parse_get_args(args)
+    as_json = opts["json"]
+    blocks = ssh_config_blocks()
+    try:
+        peer, _ = pick_cached(cfg, blocks, opts["name"])
+    except SystemExit:
+        if as_json:
+            print(json.dumps({"device": opts["name"], "error": "그 이름의 PC 를 찾지 못했거나 이름이 여러 곳과 맞습니다"},
+                             ensure_ascii=False))
+        return 1
+    device = peer["name"]
+    paths = list(opts["paths"])
+
+    if opts["list"] or (not paths and not as_json and sys.stdin.isatty()):
+        result = fetch_listing(peer, cfg, blocks, opts["folder"], opts["limit"])
+        if opts["list"]:
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False))
+            elif "error" in result:
+                print(c("오류: ", "31") + f"{device}: {result['error']}", file=sys.stderr)
+            else:
+                print_get_table(result)
+            return 1 if "error" in result else 0
+        # 경로 없이 터미널에서: 목록을 보고 번호로 고른다.
+        if "error" in result:
+            die(f"{device}: {result['error']}")
+        print_get_table(result)
+        if not result["entries"]:
+            return 0
+        try:
+            answer = input("가져올 번호(예 1,3-5, 엔터면 취소): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if not answer:
+            return 0
+        try:
+            chosen = parse_number_selection(answer, len(result["entries"]))
+        except ValueError as e:
+            die(str(e))
+        paths = [result["entries"][n - 1]["path"] for n in chosen]
+    if not paths:
+        die(GET_USAGE, 2)
+
+    to_dir = Path(opts["to"]).expanduser() if opts["to"] else local_downloads_dir()
+    record_history("get", [device], detail=("← " + " ".join(paths))[:200])
+    mkdir_error = ""
+    try:
+        to_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        mkdir_error = f"저장 폴더를 만들지 못했습니다: {e}"
+    ok = failed = 0
+    for remote in paths:
+        if mkdir_error:
+            res = {"path": remote, "saved": None, "ok": False, "bytes": 0, "error": mkdir_error}
+        else:
+            if not as_json:
+                print(c(f"← {device}: {remote}", "36"), flush=True)
+            res = fetch_one(peer, cfg, blocks, remote, to_dir)
+        ok, failed = (ok + 1, failed) if res["ok"] else (ok, failed + 1)
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False), flush=True)
+        elif res["ok"]:
+            print(c(f"  저장: {res['saved']} ({format_get_size(res['bytes'])})", "32"))
+        else:
+            print(c(f"  실패: {res['error']}", "31"), file=sys.stderr)
+    if as_json:
+        print(json.dumps({"done": True, "ok": ok, "failed": failed, "to": str(to_dir)}, ensure_ascii=False), flush=True)
+    else:
+        print(c(f"성공 {ok}, 실패 {failed} → {to_dir}", "31" if failed else "32"))
+    return 0 if failed == 0 else 1
+
+
 # ---------------------------------------------------------------- 터미널 프로필 (profiles, C5).
 
 PROFILE_MARK = "linkmycom profiles"
@@ -7923,6 +8383,11 @@ COMMAND_HELP = {
     "cp": "linkmycom cp [-r] [-n] <로컬 원본...> <이름>:<경로>\nlinkmycom cp [-r] [-n] <이름>:<경로>... <로컬 대상>\n"
           "  scp 로 복사한다. 이름은 tailnet 주소로 풀고 set 으로 저장한 사용자·포트·키를 쓴다([사용자@]이름:경로 도 됨).\n"
           "  Windows 대상은 scp -O(옛 프로토콜, Windows OpenSSH 서버 호환). 경로를 비우면 그 PC 의 홈. 한쪽만 원격이어야 한다.",
+    "get": GET_USAGE + "\n"
+           "  다른 PC 의 폴더(기본 Downloads) 맨 윗단계를 최근 수정순으로 보고(--list), 고른 파일·폴더를 scp 로 가져온다.\n"
+           "  기본 저장 위치는 이 PC 의 Downloads(--to 로 바꿈). 같은 이름이 있으면 '이름 (1).확장자' 로 저장해 덮어쓰지 않는다.\n"
+           "  Windows 대상은 scp -O. --json 은 앱용: --list 는 한 객체(device·os·folder·path·entries[name·path·size·mtime·dir]),\n"
+           "  가져오기는 경로마다 한 줄(path·saved·ok·bytes·error)과 마무리 줄(done·ok·failed·to). 실패는 종료 1, 사용법 오류는 2.",
     "wake": "linkmycom wake <이름> [--via <켜진 PC>] [-n]\n"
             "  doctor(이름·--all)가 모아 ~/.tssh/macs.json 에 기억한 MAC 주소로 Wake-on-LAN 매직 패킷(UDP 9)을 보낸다.\n"
             "  이 PC 가 그 PC 와 같은 LAN 이면 여기서, 아니면 기록상 같은 LAN 의 켜진 PC 에서 SSH 로 보낸다(--via 로 지정).",
@@ -8061,7 +8526,7 @@ COMPLETION_WORDS = {
     "sessions": ["list", "close", "-n"],
 }
 HOST_COMMANDS = ["set", "unset", "resolve", "screen", "display", "doctor", "exec", "forward", "send", "clip",
-                 "history", "hostkey", "open", "cp", "wake", "audit", "hide", "unhide", "forget", "go", "ssh", "mac"]
+                 "history", "hostkey", "open", "cp", "get", "wake", "audit", "hide", "unhide", "forget", "go", "ssh", "mac"]
 # 호스트 이름과 함께 옵션도 완성하는 명령.
 COMPLETION_HOST_FLAGS = {
     "screen": ["--gather", "--files", "--terminal", "--forward", "--mute", "--unmute"],
@@ -8078,6 +8543,7 @@ COMPLETION_HOST_FLAGS = {
     "clip": ["all", "--text", "--file", "--image"],
     "open": ["-n"],
     "cp": ["-r", "-n"],
+    "get": ["--list", "--folder", "--limit", "--to", "--json"],
     "wake": ["--via", "-n"],
     "audit": ["all", "--since", "--json"],
 }
@@ -8245,6 +8711,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_open(cfg, argv[1:])
     if sub == "cp":
         return cmd_cp(cfg, argv[1:])
+    if sub == "get":
+        return cmd_get(cfg, argv[1:])
     if sub == "wake":
         return cmd_wake(cfg, argv[1:])
     if sub == "profiles":
